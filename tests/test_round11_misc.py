@@ -117,3 +117,17 @@ def test_extended_warning_is_per_run(caplog):
             gcm._warn_constant_gravity(1e7, 6.5e7, source,
                                        'pass vary_gravity=True')
     assert len(_warnings(caplog, 'extended')) == 2
+
+
+def test_logo_prints_on_request_only(capsys):
+    """striker.logo() prints the logo; importing striker prints nothing."""
+    import subprocess
+    import sys
+    import striker
+    striker.logo()
+    assert 's   t   r   i   k   e   r' in capsys.readouterr().out
+    out = subprocess.run([sys.executable, '-c', 'import striker'],
+                         capture_output=True, text=True, check=True,
+                         env={**__import__('os').environ,
+                              'JAX_PLATFORMS': 'cpu'})
+    assert out.stdout == ''

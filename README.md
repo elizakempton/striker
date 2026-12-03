@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/_static/striker_dark.png">
+    <img src="docs/_static/striker_light.png" alt="striker: a ray striking a banded planet" width="360">
+  </picture>
+</p>
+
 # striker
 
 [![tests](https://github.com/elizakempton/striker/actions/workflows/tests.yml/badge.svg)](https://github.com/elizakempton/striker/actions/workflows/tests.yml)

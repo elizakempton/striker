@@ -60,6 +60,7 @@ from striker.atmosphere import gcm
 from striker.atmosphere import rm_clouds
 from striker.utils import constants
 from striker.utils import log
+from striker._logo import logo
 # pylint: enable=wrong-import-position
 
 
@@ -89,7 +90,7 @@ __version__ = _version()
 # 'plotting' is left out so that `from striker import *` doesn't import
 # matplotlib; striker.plotting still works (lazily, below).
 __all__ = [
-    'clouds', 'constants', 'enable_compilation_cache', 'gcm', 'log',
+    'clouds', 'constants', 'enable_compilation_cache', 'gcm', 'log', 'logo',
     'opacity', 'results', 'rm_clouds', 'rt', 'set_log_level', 'spectra'
 ]
 

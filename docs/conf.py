@@ -87,6 +87,12 @@ html_theme_options = {
     'use_edit_page_button': True,
     'use_download_button': True,
     'show_toc_level': 2,
+    # Transparent logos, one per colour theme (the arrow and wordmark are
+    # lightened for the dark theme).
+    'logo': {
+        'image_light': '_static/striker_light.png',
+        'image_dark': '_static/striker_dark.png',
+    },
 }
 
 # Each tutorial page links back to its notebook on GitHub.
