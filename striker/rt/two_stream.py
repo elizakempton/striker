@@ -5,6 +5,8 @@ vectorized over any leading batch shape (latitude, longitude, wavelength)::
 
   two_stream                the full solve: thermal emission and reflected
                             starlight, with scattering (w0, g0)
+  delta_eddington_scale     the forward-peak rescaling of (dtau, w0, g0)
+                            that two_stream applies by default
   thermal_pure_absorption   the thermal intensity when nothing scatters
                             (w0 = 0): the same result, no tridiagonal solve
   planck_nu                 the Planck function
@@ -177,6 +179,38 @@ def _layer_optics(dtau, w0, g0, y1, y2):
     exptrm_positive = jnp.exp(jnp.minimum(lambdas * dtau, 35.0))
     exptrm_negative = 1.0 / exptrm_positive
     return lambdas, gamma, temp_e_val, exptrm_positive, exptrm_negative
+
+
+def delta_eddington_scale(dtau, w0, g0):
+    """Delta-Eddington scaling (Joseph, Wiscombe & Weinman 1976).
+
+    Particles comparable to or larger than the wavelength scatter most light
+    into a narrow forward peak, which two broad streams can't represent
+    (uncorrected, the shortwave coefficient y3 = (1 - sqrt(3) g mu_0) / 2
+    goes negative for g mu_0 > 1/sqrt(3), and a thin forward-scattering
+    layer can reflect negative light). The fraction f = g^2 of scattering
+    into the peak is treated as unscattered:
+
+        dtau' = (1 - w0 f) dtau
+        w0'   = (1 - f) w0 / (1 - w0 f)
+        g'    = (g - f) / (1 - f) = g / (1 + g)
+
+    The scaling leaves (1 - w0) dtau (the absorption) and (1 - w0 g) dtau
+    unchanged. It is the identity wherever w0 = 0 or g = 0, so pure
+    absorption and isotropic scattering are untouched. Back-scattering
+    (g < 0) has no forward peak and is left unscaled (f = 0).
+
+    Args:
+        dtau, w0, g0: Broadcastable arrays, w0 < 1 and -1 <= g0 <= 1.
+
+    Returns:
+        The scaled (dtau, w0, g0).
+    """
+    gp = jnp.maximum(g0, 0.0)
+    f = gp * gp
+    wf = w0 * f
+    return ((1.0 - wf) * dtau, w0 * (1.0 - f) / (1.0 - wf),
+            jnp.where(g0 > 0.0, gp / (1.0 + gp), g0))
 
 
 def _apply_boundary_overrides(A, B, D, E, e1_bottom, e2_bottom, is_boundary,
@@ -468,7 +502,8 @@ def two_stream(dtau,
                r_star,
                orb_sep,
                reflected=True,
-               mu_0=None):
+               mu_0=None,
+               delta_eddington=True):
     """Toon et al. two-stream emission + reflected-light solve.
 
     Ported from two_stream.h's two_stream(), for columns whose every layer
@@ -501,6 +536,11 @@ def two_stream(dtau,
             None (default) uses the C code's single value for every column,
             cos(180 deg - phase), which leaves no reflected light at all at
             quadrature.
+        delta_eddington: Rescale (dtau, w0, g0) for the forward-scattering
+            peak first (see delta_eddington_scale; default). False solves the
+            unscaled values, as the C code does. Without scattering
+            (w0 = 0) or with isotropic scattering (g0 = 0) both give the
+            same result.
 
     Returns:
         (thermal_intensity, reflected_intensity), each dtau.shape[:-1].
@@ -508,7 +548,9 @@ def two_stream(dtau,
     dtau = jnp.asarray(dtau)
     # w0 = 1 makes the two-stream formulas singular (lambda = 0).
     w0 = jnp.broadcast_to(jnp.minimum(jnp.asarray(w0), 1.0 - 1e-6), dtau.shape)
-    g0 = jnp.broadcast_to(jnp.asarray(g0), dtau.shape)
+    g0 = jnp.broadcast_to(jnp.clip(jnp.asarray(g0), -1.0, 1.0), dtau.shape)
+    if delta_eddington:
+        dtau, w0, g0 = delta_eddington_scale(dtau, w0, g0)
     dtau = jnp.clip(dtau, DTAU_MIN,
                     jnp.where(w0 > 0, DTAU_MAX_SCATTERING, DTAU_MAX))
     ntau = dtau.shape[-1]

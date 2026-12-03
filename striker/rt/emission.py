@@ -98,12 +98,14 @@ class Options:
         reflected: Solve for reflected starlight (needs orbital_distance).
         g0_weighting: How clouds' asymmetry parameters combine:
             'scattering' or 'extinction'.
+        delta_eddington: Delta-Eddington scaling in the two-stream solve.
     """
     batch_size: int = 1
     ln_uniform: bool = False
     full_solve: bool = False
     reflected: bool = True
     g0_weighting: str = 'scattering'
+    delta_eddington: bool = True
 
 
 @dataclasses.dataclass(eq=False)
@@ -1057,6 +1059,7 @@ def setup(atmosphere,
           dtype=np.float32,
           clouds=None,
           asymmetry_weighting='scattering',
+          delta_eddington=True,
           full_solve=False,
           tab=None,
           stellar_angle='local',
@@ -1259,7 +1262,8 @@ def setup(atmosphere,
                      ln_uniform=bool(ln_uniform),
                      full_solve=bool(full_solve),
                      reflected=orbital_distance is not None,
-                     g0_weighting=asymmetry_weighting))
+                     g0_weighting=asymmetry_weighting,
+                     delta_eddington=bool(delta_eddington)))
 
 
 def visible_size(nlon):
@@ -1587,7 +1591,8 @@ def _point_kernel(wls, temperature, temperature_solve, pressure, dl, tab, phase,
                                      r_star,
                                      orb_sep,
                                      reflected=opts.reflected,
-                                     mu_0=mu_0)
+                                     mu_0=mu_0,
+                                     delta_eddington=opts.delta_eddington)
 
     return jax.lax.map(step, (wls, ext_t, alb_t, g_t),
                        batch_size=opts.batch_size)
@@ -1876,6 +1881,7 @@ def emission(atmosphere,
              full_solve=False,
              clouds=None,
              asymmetry_weighting='scattering',
+             delta_eddington=True,
              verbose=True,
              stellar_angle='local',
              emitting_radius='limb',
@@ -1954,6 +1960,13 @@ def emission(atmosphere,
             coefficient) or 'extinction' (by extinction over the total, gas
             included, as the C code -- which dilutes g wherever the gas
             absorbs).
+        delta_eddington: Delta-Eddington scaling (Joseph, Wiscombe &
+            Weinman 1976) in the two-stream solve (default True): the
+            forward-scattering peak of cloud particles (f = g^2 of the
+            scattered light) counts as unscattered, so forward-scattering
+            clouds are more transparent, and their reflected light can't go
+            negative. False: unscaled, as the C code. No effect without
+            clouds or with isotropic scatterers (g = 0).
         verbose: Show a progress bar.
         stellar_angle: The star's zenith angle in the reflected-light
             boundary condition: 'local' (default) each column's own,
@@ -2034,6 +2047,7 @@ def emission(atmosphere,
                dtype=dtype,
                clouds=clouds,
                asymmetry_weighting=asymmetry_weighting,
+               delta_eddington=delta_eddington,
                full_solve=full_solve,
                stellar_angle=stellar_angle,
                emitting_radius=emitting_radius,
@@ -2130,6 +2144,7 @@ def _spectrum(st, opacity, batch, verbose, t0, columns=None, **meta_kw):
                 clouds=[] if st.clouds is None else st.clouds.names,
                 n_visible_columns=int(
                     np.count_nonzero(np.asarray(st.weight).sum(0))),
+                delta_eddington=st.opts.delta_eddington,
                 doppler_edge_pixels_trimmed=[lo, hi],
                 **_blend_meta(radius,
                               meta_kw.get('orbital_distance') is not None),
@@ -2480,6 +2495,7 @@ def _phase_curve_shared(atmosphere,
                 **_blend_meta(method,
                               kw.get('orbital_distance') is not None),
                 stellar_angle=kw.get('stellar_angle', 'local'),
+                delta_eddington=bool(kw.get('delta_eddington', True)),
                 r_star=float(r_star),
                 t_star=float(t_star),
                 orbital_distance=kw.get('orbital_distance'),
