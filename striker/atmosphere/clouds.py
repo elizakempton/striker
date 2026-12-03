@@ -1,0 +1,587 @@
+"""Clouds and hazes for transmission and emission spectra.
+
+These are what the spectra functions take as their `clouds=` argument.
+
+Cloud(field, spectrum, albedo, asymmetry, albedo_field, asymmetry_field)
+    Extinction field(cell) [1/m] times spectrum(lambda). The single-scattering
+    albedo and asymmetry (used in emission) are numbers or functions of
+    wavelength, optionally multiplied by a spatial factor (albedo_field,
+    asymmetry_field). gray_deck(p_top_bar, ...) and
+    power_law_haze(cross_section, gamma, ...) build common ones.
+BinnedCloud(field, bin, ext, albedo, asymmetry, table_wavelength_um)
+    Optical properties that vary with position: each cell picks a row of
+    per-wavelength tables. gcm.read_rm returns one per Roman & Rauscher
+    condensate species, with one table row per pressure of the Mie tables.
+
+Example::
+
+    from striker import clouds, spectra
+    spec = spectra.transmission(atm, opac, R_STAR,
+                                clouds=clouds.gray_deck(p_top_bar=1e-2))
+    spec = spectra.emission(
+        atm, opac, R_STAR, T_STAR, orbital_distance=a,
+        clouds=atm.clouds + [clouds.power_law_haze(1e-30, gamma=-4,
+                                                   albedo=1.0)])
+
+field: an (nlat, nlon, ntau) array on the atmosphere's cells [1/m], or a
+function (T [K], P [Pa]) -> that array.
+spectrum: None (gray) or a function wavelength_um (nw,) -> (nw,)
+dimensionless shape.
+
+prepare(clouds, T, P, wavelength_um) turns any list of them into CloudArrays,
+the one form both backends use: each cloud's extinction field, each cell's
+table row, and the tables on the wavelength grid (a Cloud is one row). In
+transmission the cloud extinction adds to the gas's before the ray integral;
+in emission it also sets each cell's single-scattering albedo and asymmetry
+for the two-stream solve. Clouds are not Doppler-shifted (their spectra are
+smooth on the scale of a wind shift). Between levels a cloud is treated like
+the gas opacity, except that the fast transmission backend makes an opaque
+gray deck a hard surface (opaque_deck_top_pa): interpolating a 0 / opaque
+extinction would put its top at the highest neighbouring cell's.
+"""
+import dataclasses
+from typing import Callable, Optional, Union
+
+import numpy as np
+
+from striker.utils import checks
+from striker.utils import constants
+from striker.utils import log
+
+_logger = log.get_logger(__name__)
+
+PA_PER_BAR = constants.PA_PER_BAR
+# gray_deck tops [bar] this deep or deeper get a unit warning (Pa given?).
+_MAX_PLAUSIBLE_DECK_BAR = 1e3
+# Opaque but finite (an inf would give 0 * inf = nan in the path-matrix
+# product): even a 1 m path gives tau = 1e6.
+OPAQUE_KAPPA = 1e6
+# Haze cross sections above this [m^2] get a warning (given in cm^2?). For
+# scale: H2's Rayleigh cross section at 1 um is ~8e-33 m^2 (8e-29 cm^2).
+PLAUSIBLE_CROSS_SECTION = 1e-20
+
+
+# eq=False: identity equality (numpy fields make value == ambiguous), and
+# hashable, so clouds can be dict keys and `cloud in list` works.
+@dataclasses.dataclass(eq=False)
+class Cloud:
+    """A cloud whose extinction is separable in position and wavelength.
+
+    Each cell's extinction is field[cell] * spectrum(lambda).
+
+    Attributes:
+        field: (nlat, nlon, ntau) extinction [1/m], or a function (T, P) ->
+            that array.
+        spectrum: Function wavelength_um -> (nw,) spectral shape; None means
+            gray.
+        name: Label used in messages.
+        albedo: Single-scattering albedo (emission), or a function
+            wavelength_um -> it.
+        asymmetry: Asymmetry parameter g (emission), or a function
+            wavelength_um -> it.
+        albedo_field: Optional spatial factor on the albedo: an (nlat, nlon,
+            ntau) array, or a function (T, P) -> that; None means 1
+            everywhere.
+        asymmetry_field: Optional spatial factor on the asymmetry, in the
+            same form as albedo_field; None means 1 everywhere.
+    """
+    field: Union[np.ndarray, Callable]
+    spectrum: Optional[Callable] = None
+    name: str = 'cloud'
+    albedo: Union[float, Callable] = 0.0
+    asymmetry: Union[float, Callable] = 0.0
+    albedo_field: Union[np.ndarray, Callable, None] = None
+    asymmetry_field: Union[np.ndarray, Callable, None] = None
+
+    def field_on(self, T, P):
+        """Evaluates the extinction field on the atmosphere's cells.
+
+        Args:
+            T: (nlat, nlon, ntau) temperature [K].
+            P: (nlat, nlon, ntau) pressure [Pa].
+
+        Returns:
+            (nlat, nlon, ntau) extinction [1/m].
+
+        Raises:
+            ValueError: If the field has the wrong shape, or is negative or
+                not finite.
+        """
+        f = self.field(T, P) if callable(self.field) else self.field
+        f = check_field(self.name, f, np.shape(T))
+        if f.size and not np.any(f > 0):
+            log.warn_once(
+                _logger, '%s: no cloudy cell on this atmosphere (its P runs '
+                '%.3g-%.3g bar); are its pressure bounds in bar?', self.name,
+                float(np.min(P)) / PA_PER_BAR,
+                float(np.max(P)) / PA_PER_BAR,
+                key=('empty cloud', self.name))
+        return f
+
+    def spatial_on(self, which, T, P):
+        """Evaluates the spatial factor on the albedo or asymmetry.
+
+        Args:
+            which: 'albedo' or 'asymmetry'.
+            T: (nlat, nlon, ntau) temperature [K].
+            P: (nlat, nlon, ntau) pressure [Pa].
+
+        Returns:
+            (nlat, nlon, ntau) spatial factor; ones if it is not set.
+
+        Raises:
+            ValueError: If the factor has the wrong shape.
+        """
+        f = getattr(self, f'{which}_field')
+        if f is None:
+            return np.ones(np.shape(T))
+        f = np.asarray(f(T, P) if callable(f) else f, float)
+        if f.shape != np.shape(T):
+            raise ValueError(f'{self.name}: {which}_field has shape '
+                             f'{f.shape}, the atmosphere {np.shape(T)}')
+        return f
+
+    def albedo_on(self, wavelength_um):
+        """Returns the (nw,) single-scattering albedo, in [0, 1].
+
+        Raises:
+            ValueError: If any value is outside [0, 1].
+        """
+        a = _spectral(self.albedo, wavelength_um)
+        if np.any(a < 0) or np.any(a > 1):
+            raise ValueError(f'{self.name}: albedo must be in [0, 1]')
+        return a
+
+    def asymmetry_on(self, wavelength_um):
+        """Returns the (nw,) asymmetry parameter, in [-1, 1].
+
+        Raises:
+            ValueError: If any value is outside [-1, 1].
+        """
+        g = _spectral(self.asymmetry, wavelength_um)
+        if np.any(np.abs(g) > 1):
+            raise ValueError(f'{self.name}: asymmetry must be in [-1, 1]')
+        return g
+
+    def spectrum_on(self, wavelength_um):
+        """Returns the (nw,) spectral shape (ones for a gray cloud)."""
+        w = np.asarray(wavelength_um, float)
+        return np.ones_like(w) if self.spectrum is None else np.broadcast_to(
+            np.asarray(self.spectrum(w), float), w.shape)
+
+
+@dataclasses.dataclass(eq=False)
+class BinnedCloud:
+    """A cloud whose optical properties vary with position and wavelength.
+
+    The properties are not separable: each cell's extinction is
+    field[cell] * ext[bin[cell], lambda], with single-scattering albedo
+    albedo[bin[cell], lambda] and asymmetry asymmetry[bin[cell], lambda]. The
+    tables are on table_wavelength_um and interpolated linearly in
+    wavelength. gcm.read_rm builds one per Roman & Rauscher condensate
+    species (field: extinction at Q_ext = 1 [1/m]; tables: Mie Q_ext, pi0, g,
+    one row per pressure of the scattering data).
+
+    Attributes:
+        field: (nlat, nlon, ntau) extinction [1/m].
+        bin: (nlat, nlon, ntau) int, each cell's row of the tables.
+        ext: (nbin, n_table_wavelengths) extinction efficiency.
+        albedo: (nbin, n_table_wavelengths) single-scattering albedo.
+        asymmetry: (nbin, n_table_wavelengths) asymmetry parameter.
+        table_wavelength_um: (n_table_wavelengths,) table wavelengths [um],
+            ascending.
+        name: Label used in messages.
+        column_tau_native: (nlat, nlon) column optical depth on the GCM's
+            native levels, in the same units as field (Q_ext = 1, times the
+            reference Q_ext if one was applied); a diagnostic: the field's
+            column integral should match it.
+    """
+    field: np.ndarray
+    bin: np.ndarray
+    ext: np.ndarray
+    albedo: np.ndarray
+    asymmetry: np.ndarray
+    table_wavelength_um: np.ndarray
+    name: str = 'cloud'
+    column_tau_native: np.ndarray = None
+
+    # P is unused, but the signature matches Cloud.field_on.
+    def field_on(self, T, P):  # pylint: disable=unused-argument
+        """Returns the (nlat, nlon, ntau) extinction [1/m] on these cells.
+
+        Raises:
+            ValueError: If the field's shape differs from T's, or it is
+                negative or not finite.
+        """
+        return check_field(self.name, self.field, np.shape(T))
+
+    def tables_on(self, wavelength_um):
+        """Interpolates the tables onto a wavelength grid.
+
+        Interpolation is linear in wavelength, held at the table ends (with
+        a one-time warning per cloud when wavelengths go past them: the Mie
+        tables of read_rm stop at 20 um).
+
+        Args:
+            wavelength_um: (nw,) wavelengths [um].
+
+        Returns:
+            (ext, albedo, asymmetry), each (nbin, nw); nbin may be 0.
+
+        Raises:
+            ValueError: If table_wavelength_um is not ascending.
+        """
+        w = np.asarray(wavelength_um, float)
+        tw = np.asarray(self.table_wavelength_um, float)
+        if tw.size > 1:
+            checks.check_ascending(f'{self.name}: table_wavelength_um', tw)
+        if w.size and tw.size:
+            for side, beyond, edge in (('short', w.min()
+                                        < tw[0], tw[0]), ('long', w.max()
+                                                          > tw[-1], tw[-1])):
+                if beyond:
+                    log.warn_once(
+                        _logger, '%s: wavelengths beyond its tables\' %g um '
+                        '(%s) edge; its optical properties are held at the '
+                        'edge values there', self.name, edge, side)
+        return tuple(
+            np.stack([np.interp(w, tw, row)
+                      for row in t]) if len(t) else np.zeros((0, w.size))
+            for t in (self.ext, self.albedo, self.asymmetry))
+
+
+def check_field(name, field, shape):
+    """Checks a cloud's extinction field on an atmosphere's cells.
+
+    Args:
+        name: The cloud's name, for messages.
+        field: The extinction [1/m], array-like.
+        shape: The atmosphere's (nlat, nlon, ntau).
+
+    Returns:
+        field as a float array.
+
+    Raises:
+        ValueError: If the shape differs, or it is negative or not finite.
+    """
+    f = np.asarray(field, float)
+    if f.shape != tuple(shape):
+        raise ValueError(f'{name}: field has shape {f.shape}, the atmosphere '
+                         f'{tuple(shape)}')
+    if np.any(f < 0) or not np.all(np.isfinite(f)):
+        raise ValueError(f'{name}: field must be finite and >= 0 (use '
+                         'OPAQUE_KAPPA for an opaque cell)')
+    return f
+
+
+def _spectral(x, wavelength_um):
+    """Returns a number or a function of wavelength_um as an (nw,) array."""
+    w = np.asarray(wavelength_um, float)
+    return np.broadcast_to(np.asarray(x(w) if callable(x) else x, float),
+                           w.shape).copy()
+
+
+def gray_deck(p_top_bar, kappa=OPAQUE_KAPPA, albedo=0.0, asymmetry=0.0):
+    """Builds a gray cloud deck.
+
+    Every cell deeper than p_top_bar gets extinction kappa, as the C code's
+    CLOUD_TOP_PRES / run.py's gray_cloud_deck.
+
+    Args:
+        p_top_bar: Pressure of the deck's top [bar].
+        kappa: Extinction below the top [1/m] (default opaque).
+        albedo: Single-scattering albedo, for emission (see Cloud).
+        asymmetry: Asymmetry parameter, for emission (see Cloud).
+
+    Returns:
+        A Cloud.
+
+    Raises:
+        ValueError: If p_top_bar or kappa is not a finite positive number.
+    """
+    if not np.isfinite(p_top_bar) or p_top_bar <= 0:
+        raise ValueError('gray_deck: p_top_bar must be a finite, positive '
+                         f'pressure [bar], not {p_top_bar!r}')
+    if not np.isfinite(kappa) or kappa <= 0:
+        raise ValueError('gray_deck: kappa must be a finite, positive '
+                         f'extinction [1/m], not {kappa!r}')
+    if p_top_bar >= _MAX_PLAUSIBLE_DECK_BAR:
+        _logger.warning(
+            'gray_deck: p_top_bar = %g bar is deeper than any GCM grid; is '
+            'it in Pa? (it is in bar)', p_top_bar)
+    return Cloud(_DeckField(p_top_bar * PA_PER_BAR, kappa), None,
+                 f'gray deck {p_top_bar:g} bar', albedo, asymmetry)
+
+
+def opaque_deck_top_pa(cloud, min_kappa=OPAQUE_KAPPA):
+    """Returns an opaque gray deck's top pressure [Pa], or None.
+
+    The fast transmission backend treats such a deck as a hard surface (its
+    top, interpolated between columns) rather than as extinction, which
+    interpolated between an opaque cell and a clear one would make
+    opaque.
+
+    Args:
+        cloud: A Cloud or BinnedCloud.
+        min_kappa: The smallest kappa [1/m] that counts as opaque. The
+            transmission backend passes the kappa whose chord optical depth
+            across one level is ~30 (far lower than OPAQUE_KAPPA).
+
+    Returns:
+        The deck's top pressure [Pa] if cloud is a gray_deck with kappa >=
+        min_kappa (and no spectral shape), else None.
+    """
+    if (isinstance(cloud, Cloud) and isinstance(cloud.field, _DeckField) and
+            cloud.spectrum is None and cloud.field.kappa >= min_kappa):
+        return float(cloud.field.p_top)
+    return None
+
+
+# The fields and spectra of gray_deck and power_law_haze are small module-
+# level classes, not closures, so the clouds can be pickled (multiprocessing).
+@dataclasses.dataclass(frozen=True)
+class _DeckField:
+    """kappa below p_top [Pa], 0 above: a gray deck's field (T, P)."""
+    p_top: float
+    kappa: float
+
+    def __call__(self, T, P):  # pylint: disable=unused-argument
+        return np.where(np.asarray(P) > self.p_top, self.kappa, 0.0)
+
+
+@dataclasses.dataclass(frozen=True)
+class _HazeField:
+    """cross_section * n between optional pressure bounds [Pa]."""
+    cross_section: float
+    p_min: Optional[float] = None
+    p_max: Optional[float] = None
+
+    def __call__(self, T, P):
+        P, T = np.asarray(P, float), np.asarray(T, float)
+        f = self.cross_section * P / (constants.K_B * T)
+        if self.p_min is not None:
+            f = np.where(P >= self.p_min, f, 0.0)
+        if self.p_max is not None:
+            f = np.where(P <= self.p_max, f, 0.0)
+        return f
+
+
+@dataclasses.dataclass(frozen=True)
+class _PowerLaw:
+    """(wavelength / reference)^gamma: a haze's spectral shape."""
+    reference_um: float
+    gamma: float
+
+    def __call__(self, wavelength_um):
+        return (np.asarray(wavelength_um, float) /
+                self.reference_um)**self.gamma
+
+
+def power_law_haze(cross_section,
+                   gamma=-4.0,
+                   reference_um=1.0,
+                   p_min_bar=None,
+                   p_max_bar=None,
+                   albedo=0.0,
+                   asymmetry=0.0):
+    """Builds a power-law haze (enhanced Rayleigh scattering).
+
+    kappa = cross_section * (lambda / reference_um)^gamma * n [1/m], with
+    n = P / (k T) the gas number density [1/m^3], as run.py's hazes
+    (gamma = -4: Rayleigh; steeper: 'super-Rayleigh').
+
+    Args:
+        cross_section: Cross section per gas molecule at reference_um, in
+            m^2 (SI, not cm^2: 1 cm^2 = 1e-4 m^2). For scale, H2's Rayleigh
+            cross section at 1 um is ~8e-33 m^2; values above 1e-20 m^2 get
+            a warning.
+        gamma: Power-law index in wavelength.
+        reference_um: Reference wavelength [um].
+        p_min_bar: If set, no haze at pressures below this [bar].
+        p_max_bar: If set, no haze at pressures above this [bar]. A bounded
+            haze's edge falls between levels, so its column converges only
+            to first order in the level spacing (~13% at 60 levels, ~5% at
+            240); an unbounded haze is second order.
+        albedo: Single-scattering albedo, for emission (see Cloud; Rayleigh
+            scattering is albedo=1, asymmetry=0).
+        asymmetry: Asymmetry parameter, for emission (see Cloud).
+
+    Returns:
+        A Cloud.
+
+    Raises:
+        ValueError: If cross_section or reference_um is not a finite
+            positive number, gamma is not finite, a pressure bound is not
+            a finite positive number, or p_min_bar >= p_max_bar.
+    """
+    for name, value in (('cross_section', cross_section), ('reference_um',
+                                                           reference_um)):
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f'power_law_haze: {name} must be a finite, '
+                             f'positive number, not {value!r}')
+    if not np.isfinite(gamma):
+        raise ValueError(f'power_law_haze: gamma must be finite, not {gamma!r}')
+    for name, value in (('p_min_bar', p_min_bar), ('p_max_bar', p_max_bar)):
+        if value is not None and (not np.isfinite(value) or value <= 0):
+            raise ValueError(f'power_law_haze: {name} must be a finite, '
+                             f'positive pressure [bar] or None, not {value!r}')
+    if (p_min_bar is not None and p_max_bar is not None and
+            p_min_bar >= p_max_bar):
+        raise ValueError(
+            f'power_law_haze: p_min_bar ({p_min_bar:g}) must be below '
+            f'p_max_bar ({p_max_bar:g}): the haze lies between them '
+            '(p_min_bar is its top)')
+    if cross_section > PLAUSIBLE_CROSS_SECTION:
+        _logger.warning(
+            'power_law_haze: cross_section=%g m^2 per molecule is above %g '
+            'm^2; does it look like cm^2? (it is in m^2; 1 cm^2 = 1e-4 m^2)',
+            cross_section, PLAUSIBLE_CROSS_SECTION)
+    field = _HazeField(cross_section,
+                       None if p_min_bar is None else p_min_bar * PA_PER_BAR,
+                       None if p_max_bar is None else p_max_bar * PA_PER_BAR)
+    return Cloud(field, _PowerLaw(reference_um, gamma),
+                 f'power-law haze (gamma {gamma:g})', albedo, asymmetry)
+
+
+def as_list(clouds):
+    """Normalizes a clouds argument to a list.
+
+    Args:
+        clouds: None, one Cloud / BinnedCloud, or a sequence of them.
+
+    Returns:
+        A list of Cloud / BinnedCloud objects (empty for None).
+
+    Raises:
+        TypeError: If any element is not a Cloud or BinnedCloud.
+    """
+    if clouds is None:
+        return []
+    if isinstance(clouds, (Cloud, BinnedCloud)):
+        return [clouds]
+    out = list(clouds)
+    if not all(isinstance(c, (Cloud, BinnedCloud)) for c in out):
+        raise TypeError('clouds must be clouds.Cloud or clouds.BinnedCloud '
+                        'objects (see clouds.gray_deck, '
+                        'clouds.power_law_haze, gcm.read_rm)')
+    # The same object twice adds its extinction twice: almost always a
+    # mistake (e.g. atm.clouds + [atm.clouds[0]]).
+    seen = set()
+    for c in out:
+        if id(c) in seen:
+            log.warn_once(
+                _logger, 'the cloud %r is given more than once: its '
+                'extinction is added each time', getattr(c, 'name', 'cloud'))
+        seen.add(id(c))
+    return out
+
+
+@dataclasses.dataclass(eq=False)
+class CloudArrays:
+    """Any list of clouds in the one form both backends use.
+
+    Built by clouds.prepare. For each cloud c and cell::
+
+        extinction = fields[c, cell] * ext[c, bins[c, cell], lambda]
+        albedo     = clip(albedo_scale[c, cell]
+                          * albedo[c, bins[c, cell], lambda], 0, 1)
+        asymmetry  = clip(asymmetry_scale[c, cell]
+                          * asymmetry[c, bins[c, cell], lambda], -1, 1)
+
+    A separable Cloud is one bin; a BinnedCloud brings its own.
+
+    Attributes:
+        fields: (ncloud, nlat, nlon, ntau) extinction [1/m].
+        bins: (ncloud, nlat, nlon, ntau) int table rows.
+        ext: (ncloud, nbin, nw) extinction efficiency.
+        albedo: (ncloud, nbin, nw) single-scattering albedo.
+        asymmetry: (ncloud, nbin, nw) asymmetry parameter.
+        albedo_scale: (ncloud, nlat, nlon, ntau) spatial factor on albedo.
+        asymmetry_scale: (ncloud, nlat, nlon, ntau) spatial factor on
+            asymmetry.
+        names: The clouds' names.
+    """
+    fields: np.ndarray
+    bins: np.ndarray
+    ext: np.ndarray
+    albedo: np.ndarray
+    asymmetry: np.ndarray
+    albedo_scale: np.ndarray
+    asymmetry_scale: np.ndarray
+    names: list
+
+    def columns(self, index):
+        """Returns the same clouds on a subset of longitude columns.
+
+        Args:
+            index: Index into the second spatial axis (longitude).
+
+        Returns:
+            A CloudArrays with the spatial arrays restricted to index.
+        """
+
+        def sub(a):
+            return a[:, :, index]
+
+        return dataclasses.replace(self,
+                                   fields=sub(self.fields),
+                                   bins=sub(self.bins),
+                                   albedo_scale=sub(self.albedo_scale),
+                                   asymmetry_scale=sub(self.asymmetry_scale))
+
+
+def prepare(clouds, T, P, wavelength_um):
+    """Converts clouds to CloudArrays on an atmosphere's cells.
+
+    Fields given as functions are evaluated on (T, P).
+
+    Args:
+        clouds: None, a cloud, or a list of Cloud / BinnedCloud.
+        T: (nlat, nlon, ntau) temperature [K].
+        P: (nlat, nlon, ntau) pressure [Pa].
+        wavelength_um: (nw,) wavelengths [um].
+
+    Returns:
+        A CloudArrays on the cells of T, P and the wavelengths wavelength_um,
+        or None if there are no clouds. A BinnedCloud with no table rows
+        (and so no extinction anywhere) is left out.
+
+    Raises:
+        ValueError: If a BinnedCloud has extinction but no table rows.
+    """
+    cloud_list = []
+    for c in as_list(clouds):
+        if isinstance(c, BinnedCloud) and np.shape(c.ext)[0] == 0:
+            if np.any(np.asarray(c.field) != 0):
+                raise ValueError(f'{c.name}: extinction but no table rows')
+            continue
+        cloud_list.append(c)
+    if not cloud_list:
+        return None
+    w = np.asarray(wavelength_um, float)
+    parts = []
+    for c in cloud_list:
+        if isinstance(c, BinnedCloud):
+            f, b = c.field_on(T, P), np.asarray(c.bin, int)
+            tabs = c.tables_on(w)
+            sa = sg = np.ones(np.shape(T))
+        else:
+            f, b = c.field_on(T, P), np.zeros(np.shape(T), int)
+            tabs = (c.spectrum_on(w)[None], c.albedo_on(w)[None],
+                    c.asymmetry_on(w)[None])
+            sa, sg = c.spatial_on('albedo', T,
+                                  P), c.spatial_on('asymmetry', T, P)
+        parts.append((f, b, tabs, sa, sg))
+    nb = max(p[2][0].shape[0] for p in parts)
+
+    def pad(t):
+        return np.pad(t, ((0, nb - t.shape[0]), (0, 0)))
+
+    return CloudArrays(fields=np.stack([p[0] for p in parts]),
+                       bins=np.stack([p[1] for p in parts]),
+                       ext=np.stack([pad(p[2][0]) for p in parts]),
+                       albedo=np.stack([pad(p[2][1]) for p in parts]),
+                       asymmetry=np.stack([pad(p[2][2]) for p in parts]),
+                       albedo_scale=np.stack([p[3] for p in parts]),
+                       asymmetry_scale=np.stack([p[4] for p in parts]),
+                       names=[c.name for c in cloud_list])

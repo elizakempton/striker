@@ -1,0 +1,103 @@
+## striker's matplotlib style.
+##
+## Every striker.plotting function draws inside this style (it is applied for
+## the duration of the call and the global rcParams are restored afterwards).
+## Call striker.plotting.use_style() to apply it to your own figures too, e.g.
+## at the top of a notebook.
+##
+## Lines starting with "##" are notes. Lines without a "#" are on (striker's
+## defaults: only a few). Lines starting with a single "#" are example
+## settings: delete the "#" to switch one on. The values shown are
+## only suggestions. Keys are matplotlib rcParams; see
+## https://matplotlib.org/stable/users/explain/customizing.html for the full
+## list. Colours are names or hex codes WITHOUT the leading "#" (e.g. 1f77b4),
+## since "#" starts a comment here.
+##
+## To use a different style file instead of this one, set the environment
+## variable STRIKER_MPLSTYLE to its path (or to a matplotlib style name), or
+## call striker.plotting.set_style(path_or_name).
+
+
+## ***************************************************************************
+## * Figure                                                                  *
+## ***************************************************************************
+#figure.figsize: 6.4, 4.8         # width, height [inches]
+#figure.dpi: 100                  # on-screen resolution
+#figure.facecolor: white
+#figure.constrained_layout.use: True  # automatic spacing of axes and labels
+
+
+## ***************************************************************************
+## * Font                                                                    *
+## ***************************************************************************
+#font.family: serif               # serif, sans-serif or monospace
+#font.serif: DejaVu Serif, Times New Roman, Times
+#font.sans-serif: DejaVu Sans, Helvetica, Arial
+#font.size: 10.0                  # base size [pt]; relative sizes scale with it
+#mathtext.fontset: dejavuserif    # dejavusans, dejavuserif, cm, stix, stixsans
+#text.usetex: False               # True needs a working LaTeX installation
+
+
+## ***************************************************************************
+## * Axes                                                                    *
+## ***************************************************************************
+#axes.linewidth: 0.8              # frame (spine) width [pt]
+#axes.labelsize: medium           # axis-label size (or a size in pt)
+#axes.titlesize: large            # title size (or a size in pt)
+#axes.grid: False
+#axes.spines.top: True
+#axes.spines.right: True
+#axes.prop_cycle: cycler('color', ['1f77b4', 'ff7f0e', '2ca02c', 'd62728', '9467bd', '8c564b'])
+axes.formatter.use_mathtext: True  # 10^x rather than 1e+x on log axes
+
+
+## ***************************************************************************
+## * Ticks                                                                   *
+## ***************************************************************************
+#xtick.direction: in              # in, out or inout
+#ytick.direction: in
+#xtick.top: True                  # ticks on the top axis too
+#ytick.right: True                # ticks on the right axis too
+#xtick.minor.visible: True
+#ytick.minor.visible: True
+#xtick.major.size: 3.5            # tick length [pt]
+#ytick.major.size: 3.5
+#xtick.labelsize: medium
+#ytick.labelsize: medium
+
+
+## ***************************************************************************
+## * Lines                                                                   *
+## ***************************************************************************
+#lines.linewidth: 1.5             # [pt]
+#lines.markersize: 6              # [pt]
+
+
+## ***************************************************************************
+## * Legend                                                                  *
+## ***************************************************************************
+#legend.frameon: False
+#legend.fontsize: medium
+#legend.handlelength: 2.0
+
+
+## ***************************************************************************
+## * Images and colormaps (the maps and contribution plots)                  *
+## ***************************************************************************
+## striker's maps pick their own colormap per field (inferno for T, RdBu_r
+## for winds); image.cmap is the fallback for everything else.
+#image.cmap: viridis
+#image.interpolation: antialiased
+#pcolormesh.snap: True
+
+
+## ***************************************************************************
+## * Saving figures                                                          *
+## ***************************************************************************
+## These are read when the figure is saved, so they apply to fig.savefig()
+## after use_style() (or inside style_context()), not just to striker's own
+## plotting calls.
+#savefig.dpi: figure              # or a number, e.g. 300
+#savefig.format: png
+savefig.bbox: tight               # trim whitespace; keeps labels inside the saved figure
+#savefig.transparent: False

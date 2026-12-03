@@ -1,0 +1,23 @@
+"""Physical constants, in SI units.
+
+k_B, c and h are exact (2019 SI); the others are CODATA 2018 values.
+
+They are NumPy float64 scalars, not Python floats, on purpose: JAX promotes a
+float32 array combined with a float64 scalar to float64, but keeps float32 for
+a Python float. The emission code relies on that promotion, e.g. the Planck
+function's nu**3 (~3e43 at 1 um) overflows float32.
+"""
+import numpy as np
+
+K_B = np.float64(1.380649e-23)  # Boltzmann constant [J / K]
+C = np.float64(299792458.0)  # speed of light [m / s]
+H = np.float64(6.62607015e-34)  # Planck constant [J s]
+AMU = np.float64(1.66053906660e-27)  # atomic mass unit [kg]
+G = np.float64(6.67430e-11)  # gravitational constant [m^3 / (kg s^2)]
+R_GAS = np.float64(8.314462618)  # molar gas constant [J / (mol K)]
+
+# Unit conversions and numerical floors (not physical constants).
+PA_PER_BAR = np.float64(1e5)  # pascals per bar
+# Floor before log10 of an opacity / abundance (log10 -> -300, not -inf).
+TINY = 1e-300
+LOG10_TINY = -300.0

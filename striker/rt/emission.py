@@ -1,0 +1,2627 @@
+"""Emission: the planet's thermal emission and reflected starlight in 3D.
+
+  emission(atm, opacity, r_star, t_star, ...)
+      an EmissionSpectrum at one orbital phase
+  phase_curve(atm, opacity, r_star, t_star, phases=...)
+      a PhaseCurve
+  emission_contribution(...)
+      a leave-one-out Contribution
+
+Each visible column is solved with the two-stream method (two_stream), and
+the columns are summed over the planet's disc by their projected areas
+(flux.projected_area_weights). Each column's cells are sampled where its
+line of sight crosses each level, as the C code
+rt_emission_2stream_multiphase.c does. Only the visible
+longitude columns are solved: the others have disc weight 0. The visible set
+is padded to a fixed size (visible_size), and the last chunk of wavelengths
+to the chunk size, so the kernels compile once whatever the phase; the
+padding's results are dropped. The disc sum is done chunk by chunk, so only
+the spectra are kept, not every column's intensity.
+
+Which kernel runs (choose_kernel):
+
+  'block'
+      When: no clouds, no Doppler, every wavelength of the table.
+      How: each cell's opacity interpolated in (T, P) once per block of 64
+      wavelengths (rows of the table read together);
+      thermal_pure_absorption.
+  'point'
+      When: anything else: clouds, Doppler, full_solve, or a subset of the
+      wavelengths.
+      How: the opacity looked up per wavelength (shifted per cell with
+      Doppler); thermal_pure_absorption without clouds, the full
+      two_stream with them (or with full_solve).
+  'phases'
+      When: phase_curve without clouds or Doppler.
+      How: the 'block' lookup and the Planck functions, shared by every
+      phase.
+
+Without scattering (no clouds) the thermal intensity needs no tridiagonal
+solve (two_stream.thermal_pure_absorption); full_solve=True runs it anyway, as
+the C code does, for like-for-like benchmarks. The solve is always float64:
+in float32 it loses ~40% accuracy (differences of Planck functions across
+thin layers); the opacity lookup follows dtype.
+"""
+import collections
+import copy
+import dataclasses
+import functools
+import hashlib
+import inspect
+import itertools
+import threading
+import time
+import weakref
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import tqdm
+
+from striker.atmosphere import clouds as clouds_lib
+from striker.utils import constants
+from striker.rt import doppler as doppler_lib
+from striker.rt import fast_transit
+from striker.rt import flux
+from striker.rt import geometry
+from striker.utils import log
+from striker.opacity import lookup as opacity_lookup
+from striker import results
+from striker.rt import transmission
+from striker.rt import two_stream
+
+_logger = log.get_logger(__name__)
+
+BLOCK = 64  # wavelengths per 'block' / 'phases' kernel call
+# Star-planet separations below this [m] get a warning (unit hint).
+PLAUSIBLE_ORBITAL_DISTANCE = 1e9
+# Stellar effective temperatures [K] outside which t_star warns.
+PLAUSIBLE_T_STAR = (1000.0, 1e5)
+# What usually makes an emission spectrum non-finite, for the error message.
+_LIKELY_CAUSES = (
+    'check t_star [K], the units of r_star, r_planet (or meta["r_bottom"]), '
+    'the altitudes z and orbital_distance [m], the phase [deg], and with '
+    'doppler the winds [m/s] and rotation period [days]')
+
+
+@dataclasses.dataclass(frozen=True)
+class Options:
+    """The static (compile-time) choices of the emission kernels.
+
+    Attributes:
+        batch_size: Wavelengths solved together inside a call
+            (jax.lax.map's batch_size).
+        ln_uniform: The opacity grid is ln-uniform: Doppler lookups find
+            their bracket by arithmetic.
+        full_solve: Run the tridiagonal solves even without scattering (as
+            the C code does).
+        reflected: Solve for reflected starlight (needs orbital_distance).
+        g0_weighting: How clouds' asymmetry parameters combine:
+            'scattering' or 'extinction'.
+    """
+    batch_size: int = 1
+    ln_uniform: bool = False
+    full_solve: bool = False
+    reflected: bool = True
+    g0_weighting: str = 'scattering'
+
+
+@dataclasses.dataclass(eq=False)
+class Setup:
+    """Everything prepared before the per-wavelength solves.
+
+    The arrays hold the visible columns only, except P_full and weight. The
+    visible set is padded to a fixed size (visible_size) by repeating its
+    last column, so that the compiled kernels see the same shapes at every
+    phase; the padding's results are discarded.
+
+    Attributes:
+        r_planet: Radius of z = 0 [m].
+        rotation_period_days: Rotation period [days], or None.
+        radius: Top of the atmosphere (the top level) [m].
+        P_full: (nlat, nlon, ntau) pressure on all columns [Pa].
+        weight: (nlat, nlon) disc weights, 0 off the visible hemisphere.
+        solid: The disc-weight normalization (flux.projected_area_weights).
+        vis: The visible longitude columns (indices), padded (see above).
+        nvis: The number of real visible columns: vis[:nvis].
+        nlon: Number of longitudes in the full grid.
+        phase: Orbital phase [deg].
+        incident_frac: (nlat, nvis) the factor the starlight is scaled by.
+        mu_0: (nlat, nvis) cosine of the star's zenith angle per column
+            (<= 0: no starlight).
+        r_emit: (nw,) the radius the disc-averaged flux is spread over for
+            Fp/Fs [m] (see emission's emitting_radius). With limb sums it
+            carries only the reflected light, and without reflected light
+            it is not computed (the top of the grid stands in).
+        limb: (nw,) the limb rays' emission (fast_transit.Transit3D.
+            limb_emission: sum of I x area / r_star^2), or None: then the
+            thermal flux too is spread over r_emit.
+        edge: (lo, hi) table wavelengths at each end whose Doppler-shifted
+            lookups could fall off the table (the largest possible speed
+            divided by the pixel width); emission() trims them. (0, 0)
+            without Doppler.
+        t_star: Stellar temperature [K].
+        r_star: Stellar radius [m].
+        orb_sep: Star-planet separation [m] (1e30 without a star).
+        wl: (nw,) the opacity table's wavelengths [m].
+        tab: The opacity table: T nodes, log10 P nodes, wavelengths,
+            log10 kappa.
+        T: (nlat, nvis, ntau) temperature [K], in dtype (the opacity
+            lookup's).
+        T_solve: The same temperatures in float64, for the solve.
+        P: (nlat, nvis, ntau) pressure [Pa].
+        dl: Path lengths through each cell toward the observer [m].
+        v_los: (nlat, nvis, ntau) line-of-sight velocity [m/s], or None.
+        clouds: The cloud arrays on the visible columns, or None.
+        dtype: Precision of the opacity lookup.
+        opts: The kernels' static Options.
+        limb_rays: With return_columns and limb sums: ((2, nlat, ntau, nw)
+            every limb ray's intensity [W m^-2 Hz^-1 sr^-1], (nlat, ntau)
+            their areas [m^2]); else None.
+    """
+    r_planet: float
+    rotation_period_days: float
+    radius: float
+    P_full: np.ndarray
+    weight: np.ndarray
+    solid: float
+    vis: np.ndarray
+    nvis: int
+    nlon: int
+    phase: float
+    incident_frac: np.ndarray
+    mu_0: np.ndarray
+    r_emit: np.ndarray
+    limb: np.ndarray
+    edge: tuple
+    t_star: float
+    r_star: float
+    orb_sep: float
+    wl: np.ndarray
+    tab: list
+    T: jnp.ndarray
+    T_solve: jnp.ndarray
+    P: jnp.ndarray
+    dl: jnp.ndarray
+    v_los: jnp.ndarray
+    clouds: clouds_lib.CloudArrays
+    dtype: type
+    opts: Options
+    limb_rays: tuple = None
+
+
+# How Fp/Fs scales the disc-averaged flux (emission's emitting_radius).
+EMITTING_RADII = ('limb', 'tau=2/3', 'transit', 'top')
+# The limb optical depth that defines the 'tau=2/3' emitting radius.
+TAU_EMIT = 2.0 / 3.0
+
+
+def _incident_frac_grid(incident_frac, nlat, nlon):
+    """Returns incident_frac as a float64 (nlat, nlon) array.
+
+    Raises:
+        ValueError: If it does not broadcast to (nlat, nlon).
+    """
+    a = np.asarray(incident_frac, float)
+    try:
+        return np.broadcast_to(a, (nlat, nlon)).copy()
+    except ValueError as err:
+        raise ValueError(f'incident_frac must be a number or broadcast to '
+                         f'the (nlat, nlon) = {(nlat, nlon)} grid, not shape '
+                         f'{a.shape}') from err
+
+
+def _stellar_mu(lat, lon, phase, stellar_angle):
+    """Returns the cosine of the star's zenith angle, (nlat, nlon).
+
+    'local': each column's own, cos(lat) cos(lon) (longitude 0 is the
+    substellar point); <= 0 on the nightside. 'phase': the C code's single
+    value for the whole disc, cos(180 deg - phase).
+    """
+    lat, lon = np.radians(np.asarray(lat,
+                                     float)), np.radians(np.asarray(lon, float))
+    if stellar_angle == 'phase':
+        return np.full((lat.size, lon.size),
+                       np.cos(np.radians(180.0 - float(phase))))
+    return np.cos(lat)[:, None] * np.cos(lon)[None, :]
+
+
+# The limb model's memory budget when emission() is given none [GB].
+LIMB_MEMORY_GB = 2.0
+
+
+def emitting_radii(atmosphere,
+                   opacity,
+                   r_star,
+                   r_planet,
+                   phases,
+                   clouds=None,
+                   method='tau=2/3',
+                   max_memory_gb=None):
+    """Returns (nphase, nw) emitting radii [m]; see _emitting_geometry."""
+    return _emitting_geometry(atmosphere,
+                              opacity,
+                              r_star,
+                              r_planet,
+                              phases,
+                              clouds,
+                              method,
+                              max_memory_gb,
+                              need_radii=True)[0]
+
+
+def _limb_doppler(opacity, doppler_kw):
+    """The limb model's Doppler keywords: {} unless they can be used.
+
+    The limb rays are shifted only on a grid the transmission backend
+    accepts as ln-uniform (fast_transit.LN_UNIFORM_TOLERANCE); otherwise
+    they are left unshifted, with a warning.
+    """
+    if doppler_kw is None:
+        return {}
+    dev = fast_transit.ln_uniform_deviation(opacity.lambdas)
+    if dev <= fast_transit.LN_UNIFORM_TOLERANCE:
+        return dict(doppler=True, **doppler_kw)
+    log.warn_once(
+        _logger, 'the limb rays are not Doppler-shifted: their opacity grid '
+        'deviates from ln-uniform by %.2g pixels (more than %g; see '
+        'opacity.OpacityTable.to_ln_uniform)',
+        dev,
+        fast_transit.LN_UNIFORM_TOLERANCE,
+        key='limb doppler ln-uniform')
+    return {}
+
+
+def _phase_groups(atmosphere,
+                  r_planet,
+                  phases,
+                  budget,
+                  dtype,
+                  nw,
+                  limb,
+                  radii=False,
+                  doppler=False):
+    """Splits phases into consecutive groups whose models fit the budget.
+
+    Estimated before anything is built (as fast_transit.estimate_memory):
+    each group's crossing layout (exact; it serves both the optical depths
+    and the limb rays), building one phase's layout and a batch of
+    wavelengths (on at most every column's pairs), within budget, with a
+    quarter of it left for the limb kernel (if limb). radii (whether the
+    optical depths are needed too) doesn't change it. doppler: the layout
+    then also holds each crossing's longitude.
+
+    Returns:
+        A list of index arrays.
+    """
+    del radii, r_planet
+    lat, lon = np.asarray(atmosphere.lat, float), np.asarray(atmosphere.lon,
+                                                             float)
+    z = np.asarray(atmosphere.z, float)
+    nl, nt = lat.size, z.size
+    itemsize = np.dtype(dtype).itemsize
+    rows, width = fast_transit.crossing_layout_shape(nl, nt)
+    # pylint: disable-next=protected-access
+    per_phase = fast_transit._layout_bytes(rows, width, itemsize,
+                                           doppler) / 1e9
+    # pylint: disable-next=protected-access
+    fixed = fast_transit._FIXED_GB + fast_transit._BUILD_COPIES * per_phase
+    room = 0.75 * budget if limb else budget
+
+    def need(size):
+        # A modest wavelength batch, on at most every pair.
+        batch = fast_transit.batch_bytes_per_wavelength(
+            nl, lon.size * nt, rows, width, size, False, itemsize) * min(
+                nw, 16) / 1e9
+        return fixed + per_phase * size + batch
+
+    groups, start = [], 0
+    n = phases.size
+    while start < n:
+        end = start + 1
+        while end < n and need(end + 1 - start) <= room:
+            end += 1
+        groups.append(np.arange(start, end))
+        start = end
+    return groups
+
+
+def _emitting_geometry(atmosphere,
+                       opacity,
+                       r_star,
+                       r_planet,
+                       phases,
+                       clouds=None,
+                       method='limb',
+                       max_memory_gb=None,
+                       doppler_kw=None,
+                       dtype=np.float32,
+                       need_radii=True,
+                       return_rays=False):
+    """Returns the radius Fp/Fs spreads the disc-averaged flux over.
+
+    The phases are split up front into groups whose transmission models fit
+    max_memory_gb (_phase_groups), each compiled once.
+
+    The columns are solved for rays through the planet's disc below the
+    bottom of the grid (b < r_planet); the atmosphere above it, seen edge-on
+    at the limb, also emits, out to where it turns transparent. Methods:
+
+      'limb' (emission's default): the limb rays' own emission is
+        integrated along their chords (the returned limb sums; see
+        fast_transit.Transit3D.limb_emission); the radii are 'tau=2/3''s,
+        for the reflected light (computed only if need_radii: without
+        reflected light they don't enter Fp/Fs). An opaque (hard-surface)
+        deck is a very large extinction below its top on the limb rays.
+      'tau=2/3': around the limb seen at this phase (longitudes
+        90 - phase and 270 - phase, where the transmission backend's rays
+        run), the radius at which the chord optical depth reaches 2/3, per
+        latitude and limb (log-interpolated between levels; the bottom of
+        the grid if no ray reaches it), averaged as r^2 around the limb.
+      'transit': the radius of the planet's silhouette, R^2 = r_planet^2 +
+        2 int (1 - exp(-tau)) r dr (the transit-depth integral at this
+        phase): exact for an isothermal atmosphere.
+      'top': the top of the grid, r_planet + max(z) (independent of
+        wavelength; too bright when the grid extends far above where the
+        atmosphere turns transparent).
+
+    The optical depths are the fast transmission backend's (gas and clouds;
+    no Doppler shifts), in emission's dtype (float32 by default: the radius
+    moves by ~1e-7 relative). Its cost is about a transmission
+    spectrum per phase: in a phase curve at high vertical resolution it can
+    dominate (emitting_radius='top' or an array of radii avoids it).
+
+    Args:
+        atmosphere: The atmosphere.
+        opacity: The opacity.OpacityTable.
+        r_star: Stellar radius [m].
+        r_planet: Radius of z = 0 [m].
+        phases: Orbital phases [deg].
+        clouds: Clouds, as for emission().
+        method: 'limb', 'tau=2/3', 'transit' or 'top'.
+        max_memory_gb: Memory budget for each group's transmission model
+            and the limb kernel (default LIMB_MEMORY_GB).
+        doppler_kw: For 'limb': None, or dict(rotation_period_days=, wind=,
+            rotation=) to Doppler-shift the limb rays' opacities (needs an
+            ln-uniform wavelength grid; otherwise unshifted, with a
+            warning).
+        dtype: Precision of the transmission model's opacities (emission's
+            dtype).
+        need_radii: For 'limb': whether the 'tau=2/3' radii are needed (for
+            reflected light). If not, the returned radii are the top of the
+            grid, as placeholders.
+        return_rays: For 'limb': also return every limb ray's intensity.
+
+    Returns:
+        A tuple ((nphase, nw) radii [m], (nphase, nw) limb sums or None),
+        and with return_rays a third item: per phase, (2, nlat, ntau, nw)
+        ray intensities and (nlat, ntau) ray areas [m^2], or None (no limb
+        rays).
+
+    Raises:
+        ValueError: If a single phase's model does not fit max_memory_gb.
+    """
+    phases = np.atleast_1d(np.asarray(phases, float))
+    nw = np.asarray(opacity.lambdas).size
+    z = np.asarray(atmosphere.z, float)
+    budget = LIMB_MEMORY_GB if max_memory_gb is None else float(max_memory_gb)
+    top = np.full((phases.size, nw), r_planet + z.max())
+    if method == 'top':
+        return (top, None) + (([None] * phases.size,) if return_rays else ())
+    limb = method == 'limb'
+    tkw = _limb_doppler(opacity, doppler_kw) if limb else {}
+    radii_too = need_radii or not limb
+    # This call's models: kept together in the cache (_cached_model).
+    cache_kw = dict(call=next(_MODEL_CALLS),
+                    table=_table_fingerprint(opacity))
+    groups = _phase_groups(atmosphere,
+                           r_planet,
+                           phases,
+                           budget,
+                           dtype,
+                           nw,
+                           limb,
+                           radii=radii_too,
+                           doppler=bool(tkw.get('doppler')))
+    out = []
+    todo = list(groups)
+    while todo:
+        group = todo.pop(0)
+        try:
+            out.append((group,
+                        _geometry_group(atmosphere, opacity, r_star, r_planet,
+                                        phases[group], clouds, method, budget,
+                                        tkw, dtype, radii_too, return_rays,
+                                        cache_kw)))
+        except ValueError as err:
+            if group.size == 1 or 'crossing layout' not in str(err):
+                if 'max_memory_gb' in str(err):
+                    raise ValueError(
+                        f'emitting_radius={method!r}: {err} (pass '
+                        'max_memory_gb= to emission() or phase_curve(), or '
+                        "use emitting_radius='top')") from err
+                raise
+            # (The estimate missed: halve the group.)
+            half = group.size // 2
+            todo[:0] = [group[:half], group[half:]]
+    out.sort(key=lambda x: x[0][0])
+    radii = np.concatenate([o[1][0] for o in out])
+    limbs = None if any(o[1][1] is None for o in out) else np.concatenate(
+        [o[1][1] for o in out])
+    if limb and not need_radii and limbs is not None:
+        radii = top
+    if not return_rays:
+        return radii, limbs
+    return radii, limbs, [r for o in out for r in o[1][2]]
+
+
+# Emission's internal transmission models are reused between calls with the
+# same grid, opacity, phases and options (a retrieval or a grid of models
+# calls emission() many times on one grid): the model's construction, its
+# crossing layout and its compiled kernels are kept. The models of the last
+# MODEL_CACHE_SIZE calls are kept (all of a call's phase groups together,
+# so a repeated phase curve split into several groups reuses every one);
+# 0 turns the cache off. Each holds a padded copy of the opacity table and
+# its phases' crossing layouts; together they are kept within
+# MODEL_CACHE_MAX_GB and the call's max_memory_gb (as estimated; a call's
+# groups beyond that are not cached), except that a call's first model is
+# always kept. (Building a model is ~15% of the 'limb' stage's time; the
+# rest is the limb rays themselves.) See clear_model_cache().
+MODEL_CACHE_SIZE = 1
+MODEL_CACHE_MAX_GB = 1.0
+_MODEL_CACHE = collections.OrderedDict()
+# key -> (call number, estimated GB), beside _MODEL_CACHE.
+_MODEL_INFO = {}
+_MODEL_CALLS = itertools.count(1)
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def clear_model_cache():
+    """Drops the transmission models emission() keeps between calls."""
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE.clear()
+        _MODEL_INFO.clear()
+
+
+def _model_gb(atmosphere, opacity, phases, tkw, dtype):
+    """Estimated memory a cached model holds [GB]: its phases' crossing
+    layouts and its copy of the opacity table (wider with Doppler)."""
+    nl, nt = np.size(atmosphere.lat), np.size(atmosphere.z)
+    rows, width = fast_transit.crossing_layout_shape(nl, nt)
+    itemsize = np.dtype(dtype).itemsize
+    # pylint: disable-next=protected-access
+    layout = np.size(phases) * fast_transit._layout_bytes(
+        rows, width, itemsize, bool(tkw.get('doppler')))
+    table = np.size(opacity.log10_kappa) * itemsize * (
+        1.5 if tkw.get('doppler') else 1.0)
+    return (layout + table) / 1e9
+
+
+# Silencing the internal model's messages (log.quiet: per thread / asyncio
+# task, and it never changes the log level, so other threads' messages and
+# the user's set_level are untouched). Its memory-budget warnings, tagged
+# 'budget', are emission's own and still show.
+
+
+def _quiet():
+    """Hides striker's messages below ERROR, budget warnings aside."""
+    return log.quiet('ERROR', keep=('budget',))
+
+
+# The opacity table's arrays a cached model copies (see _table_fingerprint).
+_TABLE_ARRAYS = ('temperatures', 'pressures', 'lambdas', 'log10_kappa')
+
+
+def _table_fingerprint(opacity):
+    """A hash of the opacity table's contents, for the model cache's key.
+
+    The cached models hold their own (padded) copy of the table, so the key
+    must change when the table does, including an in-place edit
+    (opac.log10_kappa[...] += 1) of the same object: the full arrays are
+    hashed (BLAKE2b, ~1 GB/s; a few ms for the tutorial tables), not the
+    object's identity.
+    """
+    h = hashlib.blake2b(digest_size=20)
+    for name in _TABLE_ARRAYS:
+        a = np.asarray(getattr(opacity, name))
+        h.update(f'{name}{a.shape}{a.dtype.str}'.encode())
+        _hash_array(h, a)
+    return h.hexdigest()
+
+
+def _hash_array(h, a, block_bytes=1 << 25):
+    """Feeds array a's bytes (C order) to hash h without copying it whole.
+
+    A C-contiguous array is hashed in place; a strided one (e.g. a table
+    subset with a stride) one block of its leading axis at a time, so at
+    most ~block_bytes are copied at once.
+    """
+    if a.ndim == 0 or a.flags.c_contiguous:
+        h.update(memoryview(np.ascontiguousarray(a)).cast('B'))
+        return
+    if a[0].nbytes > block_bytes:
+        for row in a:
+            _hash_array(h, row, block_bytes)
+        return
+    step = max(1, block_bytes // max(a[0].nbytes, 1))
+    for i in range(0, a.shape[0], step):
+        h.update(memoryview(np.ascontiguousarray(a[i:i + step])).cast('B'))
+
+
+def _limb_kappa_blend(method):
+    """The gas-opacity blend of the limb rays' optical depths (meta's
+    kappa_blend), or None if the emitting radius uses none."""
+    if not isinstance(method, str):
+        return None
+    blend = fast_transit.DEFAULT_KAPPA_BLEND
+    if method == 'limb' and blend == 'state':
+        # The limb kernel blends ln kappa under 'state' (fast_transit's
+        # module docstring): one lookup per pair serves every ray.
+        return 'log'
+    if method in ('limb', 'tau=2/3', 'transit'):
+        return blend
+    return None
+
+
+def _blend_meta(method, reflected):
+    """meta's kappa_blend entries: kappa_blend (the limb sums' blend with
+    'limb', else the radii's), and with 'limb' plus reflected light also
+    radii_kappa_blend (the 'tau=2/3' radii the reflected light is spread
+    over come from the transmission model, with its own blend)."""
+    out = dict(kappa_blend=_limb_kappa_blend(method))
+    if reflected and isinstance(method, str) and method == 'limb':
+        out['radii_kappa_blend'] = _limb_kappa_blend('tau=2/3')
+    return out
+
+
+def _model_key(atmosphere,
+               opacity,
+               r_star,
+               r_planet,
+               phases,
+               budget,
+               tkw,
+               dtype,
+               table=None):
+    """What an internal transmission model depends on (see _cached_model):
+    the grid, the opacity table's contents (_table_fingerprint), the
+    phases and options."""
+    h = hashlib.sha1()
+    arrays = [atmosphere.lat, atmosphere.lon, atmosphere.z]
+    if tkw.get('doppler'):
+        # (The model's vmax comes from the winds.)
+        arrays += [
+            getattr(atmosphere, 'vel_ew', np.zeros(1)),
+            getattr(atmosphere, 'vel_ns', np.zeros(1))
+        ]
+    for a in arrays:
+        a = np.ascontiguousarray(np.asarray(a, float))
+        h.update(repr(a.shape).encode())
+        h.update(a.tobytes())
+    if table is None:
+        table = _table_fingerprint(opacity)
+    return (h.hexdigest(), table, float(r_star),
+            float(r_planet),
+            tuple(float(p) for p in np.ravel(phases)), float(budget),
+            repr(sorted(tkw.items())), np.dtype(dtype).str,
+            fast_transit.DEFAULT_KAPPA_BLEND)
+
+
+def _cached_model(atmosphere,
+                  opacity,
+                  r_star,
+                  r_planet,
+                  phases,
+                  budget,
+                  tkw,
+                  dtype,
+                  call=None,
+                  table=None):
+    """The internal TransmissionModel for one group of phases (cached).
+
+    Args:
+        call: The calling _emitting_geometry's number (each call's models
+            are kept together; see MODEL_CACHE_SIZE); default a new one.
+        table: _table_fingerprint(opacity), if already computed.
+    """
+    if call is None:
+        call = next(_MODEL_CALLS)
+    key = _model_key(atmosphere, opacity, r_star, r_planet, phases, budget,
+                     tkw, dtype, table)
+    with _MODEL_CACHE_LOCK:
+        # (The key holds the opacity table's contents, so another table
+        # object with the same contents shares the model.)
+        hit = _MODEL_CACHE.get(key)
+        if hit is not None:
+            _MODEL_CACHE.move_to_end(key)
+            _MODEL_INFO[key] = (call, _MODEL_INFO[key][1])
+            return hit[1]
+    with _quiet():
+        model = transmission.TransmissionModel(
+            atmosphere,
+            opacity,
+            r_star,
+            r_planet=r_planet,
+            phase=phases,
+            dtype=dtype,
+            max_memory_gb=budget,
+            **tkw)
+    # If the table changed while the model was built (another thread, or a
+    # callback), the model may hold either version: don't cache it under
+    # the key's (NC-2).
+    if MODEL_CACHE_SIZE > 0 and _table_fingerprint(opacity) != key[1]:
+        return model
+    if MODEL_CACHE_SIZE > 0:
+        gb = _model_gb(atmosphere, opacity, phases, tkw, dtype)
+        with _MODEL_CACHE_LOCK:
+            # Drop the models of calls before the last MODEL_CACHE_SIZE,
+            # then the oldest other calls' while over the cap; if this
+            # call's own models fill it, this one isn't kept (unless it is
+            # the call's first).
+            cap = min(MODEL_CACHE_MAX_GB, float(budget))
+            calls = sorted({c for c, _ in _MODEL_INFO.values()} | {call})
+            keep = set(calls[-MODEL_CACHE_SIZE:]) | {call}
+            for k in [k for k, (c, _) in _MODEL_INFO.items() if c not in keep]:
+                del _MODEL_CACHE[k], _MODEL_INFO[k]
+            for k in list(_MODEL_CACHE):
+                if sum(g for _, g in _MODEL_INFO.values()) + gb <= cap:
+                    break
+                if _MODEL_INFO[k][0] != call:
+                    del _MODEL_CACHE[k], _MODEL_INFO[k]
+            if sum(g for _, g in _MODEL_INFO.values()) + gb <= cap or not any(
+                    c == call for c, _ in _MODEL_INFO.values()):
+                _MODEL_CACHE[key] = (weakref.ref(opacity), model)
+                _MODEL_INFO[key] = (call, gb)
+    return model
+
+
+def _geometry_group(atmosphere,
+                    opacity,
+                    r_star,
+                    r_planet,
+                    phases,
+                    clouds,
+                    method,
+                    budget,
+                    tkw,
+                    dtype,
+                    radii_too,
+                    return_rays,
+                    cache_kw=None):
+    """_emitting_geometry for one group of phases: (radii, limbs, rays)."""
+    nw = np.asarray(opacity.lambdas).size
+    model = _cached_model(atmosphere, opacity, r_star, r_planet, phases,
+                          budget, tkw, dtype, **(cache_kw or {}))
+    # pylint: disable-next=protected-access
+    args, cloud_args, info = model._inputs(atmosphere, clouds)
+    no_rays = [None] * phases.size
+    if radii_too:
+        radii = _radii_of_model(model, atmosphere, clouds, method, r_planet,
+                                r_star, nw, args, cloud_args, info)
+    else:
+        radii = np.full((phases.size, nw), np.nan)
+    if method != 'limb':
+        return radii, None, no_rays
+    m = model.model
+    # An opaque deck is a very large extinction below its top on the limb
+    # rays (Transit3D._limb_deck_kappa).
+    res = m.limb_emission(args[0],
+                          args[1],
+                          *((args[2], args[3]) if m.doppler else ()),
+                          clouds=cloud_args,
+                          arrs=m.arrs,
+                          return_rays=return_rays,
+                          max_memory_gb=budget,
+                          deck=info.get('deck'))
+    if not return_rays:
+        return radii, np.asarray(res, float), no_rays
+    total, rays, area = res
+    return radii, np.asarray(total, float), [
+        (rays[q], area * r_star**2) for q in range(phases.size)
+    ]
+
+
+def _radii_of_model(model, atmosphere, clouds, method, r_planet, r_star, nw,
+                    args, cloud_args, info):
+    """The (nphase, nw) radii of one TransmissionModel ('transit' or
+    'tau=2/3', also for 'limb')."""
+    if method == 'transit':
+        depth = np.asarray(
+            model(atmosphere, clouds=clouds,
+                  check_opacity_range=False).depth_ppm, float)
+        return r_star * np.sqrt(1e-6 * depth.reshape(-1, nw))
+    m = model.model
+    T, P = args[0], args[1]
+    cpairs = None if cloud_args is None else m.cloud_pairs(cloud_args)
+    # An opaque deck (a hard surface, not extinction) bounds the radius from
+    # below: its top at the limb centres, (q, l, limb).
+    r_deck = r_planet
+    if info.get('deck') is not None:
+        z_deck = np.asarray(m.deck_top_altitude(P, info['deck']))
+        r_deck = np.zeros((len(m.phases), m.nlat, 2))
+        for q, ph in enumerate(m.phases):
+            for limb, centre in enumerate(fast_transit.limb_centers(ph)):
+                c0, c1, f = fast_transit.lon_bracket(m.lon, centre)
+                r_deck[q, :, limb] = r_planet + (1 - f) * z_deck[:, c0] + (
+                    f * z_deck[:, c1])
+        r_deck = r_deck[..., None]
+    winds = (args[2], args[3]) if m.doppler else (None, None)
+    # Compiled once per model (kept on it; it refers to the Transit3D only
+    # through a weak proxy, so it makes no reference cycle).
+    f = getattr(model, '_radius_jit', None)
+    if f is None:
+        f = jax.jit(
+            functools.partial(_chunk_radius,
+                              m=weakref.proxy(m),
+                              r_planet=float(r_planet),
+                              band=fast_transit._latitude_band_widths(m.lat)))  # pylint: disable=protected-access
+        model._radius_jit = f  # pylint: disable=protected-access
+    out = [
+        np.asarray(f(m.arrs, T, P, *winds, cpairs, r_deck, start))
+        for start in range(0, m.nchunk * m.chunk, m.chunk)
+    ]
+    return np.concatenate(out, axis=-1)[:, :nw]
+
+
+def _chunk_radius(arrs, T, P, u, v, cpairs, r_deck, start, m, r_planet, band):
+    """The 'tau=2/3' radii (q, n) for one wavelength batch of model m."""
+    pre = m.prepare(T, P, u, v, arrs=arrs)
+    tau = m.tau(T, P, start=start, arrs=arrs, pre=pre, cpairs=cpairs)
+    r_lev = r_planet + jnp.asarray(m.alt)
+    nt = m.ntau
+    # (q, l, limb, nt, n): rays from the top down.
+    tau = tau.reshape(tau.shape[:2] + (2, nt) + tau.shape[-1:])
+    # The first ray at or above 2/3, and the one above it.
+    k = jnp.sum(tau < TAU_EMIT, axis=3)
+    k1 = jnp.clip(k, 1, nt - 1)
+    t0 = jnp.take_along_axis(tau, (k1 - 1)[:, :, :, None], axis=3)[:, :, :, 0]
+    t1 = jnp.take_along_axis(tau, k1[:, :, :, None], axis=3)[:, :, :, 0]
+    r0, r1 = r_lev[k1 - 1], r_lev[k1]
+    # Log-linear in tau between the two rays (linear where tau0 = 0).
+    lt0 = jnp.log(jnp.where(t0 > 0, t0, 1.0))
+    lt1 = jnp.log(jnp.where(t1 > 0, t1, 1.0))
+    f = jnp.where(t0 > 0, (np.log(TAU_EMIT) - lt0) /
+                  jnp.where(lt1 > lt0, lt1 - lt0, 1.0),
+                  TAU_EMIT / jnp.where(t1 > 0, t1, 1.0))
+    r = r0 + jnp.clip(f, 0.0, 1.0) * (r1 - r0)
+    # No ray reaches 2/3: the opaque core below the grid (or the deck).
+    r = jnp.maximum(jnp.where(k >= nt, r_planet, r), r_deck)
+    return jnp.sqrt(jnp.einsum('qlkn,l->qn', r**2, band) / (2.0 * jnp.pi))
+
+
+class _RaySampler:
+    """Samples fields where each visible column's ray crosses each level.
+
+    The ray toward the observer from a column's base (r_planet, lat, lon)
+    runs parallel to the line of sight, so at level j (radius r_j) it is at
+    latitude asin(r_planet sin(lat) / r_j) and has moved in longitude toward
+    the sub-observer point: flux.disk_viewing_angles(r_j, ...), the C code's
+    theta_lat_solid / phi_lon_solid. Fields are interpolated bilinearly in
+    (latitude, longitude) on each level (pressure in log), as the C code
+    does with lint2D.
+
+    Attributes:
+        theta: (nlat, ncol, ntau) the ray's latitude at each level [rad].
+        phi: (nlat, ncol, ntau) its viewing longitude angle (the C code's
+            phi_lon_solid) [rad].
+    """
+
+    def __init__(self, lat, lon, cols, r_levels, r_planet, phase, slant=True):
+        """Brackets every (column, level) sample on the grid.
+
+        Args:
+            lat: (nlat,) latitudes [deg].
+            lon: (nlon,) longitudes [deg].
+            cols: Indices of the columns to sample (the visible ones).
+            r_levels: (ntau,) level radii [m].
+            r_planet: Radius of the columns' base [m].
+            phase: Orbital phase [deg].
+            slant: False samples each column's own vertical profile (the
+                ray's angles still give the Doppler projection at its base).
+        """
+        lat, lon = np.asarray(lat, float), np.asarray(lon, float)
+        radius = np.asarray(r_levels, float)[None,
+                                             None, :] if slant else (np.full(
+                                                 (1, 1, np.size(r_levels)),
+                                                 float(r_planet)))
+        theta, phi = flux.disk_viewing_angles(radius, r_planet, lat[:, None,
+                                                                    None],
+                                              lon[cols][None, :, None], phase)
+        shape = (lat.size, np.size(cols), np.size(r_levels))
+        self.theta = np.broadcast_to(np.asarray(theta), shape)
+        self.phi = np.broadcast_to(np.asarray(phi), shape)
+        lat_q = np.degrees(self.theta)
+        lon_q = (np.degrees(self.phi) - phase) % 360.0
+        self.i0, self.i1, self.g = fast_transit.lat_bracket(lat, lat_q)
+        m0, m1, f = fast_transit.lon_bracket(lon, lon_q)
+        self.m0, self.m1, self.f = (np.asarray(x) for x in (m0, m1, f))
+        self.k = np.broadcast_to(np.arange(self.theta.shape[-1]),
+                                 self.theta.shape)
+        if not slant:
+            # Each column's own cells, exactly.
+            shape = self.theta.shape
+            self.i0 = self.i1 = np.broadcast_to(
+                np.arange(lat.size)[:, None, None], shape)
+            self.m0 = self.m1 = np.broadcast_to(
+                np.asarray(cols)[None, :, None], shape)
+            self.g, self.f = np.zeros(shape), np.zeros(shape)
+
+    def __call__(self, field, log_space=False):
+        """(nlat, nlon, ntau) field -> (nlat, ncol, ntau) samples."""
+        x = np.log(field) if log_space else np.asarray(field, float)
+        k = self.k
+        lo = (1 - self.f) * x[self.i0, self.m0, k] + self.f * x[self.i0,
+                                                                self.m1, k]
+        hi = (1 - self.f) * x[self.i1, self.m0, k] + self.f * x[self.i1,
+                                                                self.m1, k]
+        out = (1 - self.g) * lo + self.g * hi
+        return np.exp(out) if log_space else out
+
+    def nearest(self, field):
+        """The nearest grid cell's value (for integer fields)."""
+        i = np.where(self.g > 0.5, self.i1, self.i0)
+        m = np.where(self.f > 0.5, self.m1, self.m0)
+        return np.asarray(field)[i, m, self.k]
+
+    def clouds(self, ca):
+        """A clouds.CloudArrays on the full grid, sampled likewise."""
+        if ca is None:
+            return None
+
+        def each(a, fn):
+            return np.stack([fn(x) for x in a])
+
+        return dataclasses.replace(ca,
+                                   fields=each(ca.fields, self),
+                                   bins=each(ca.bins, self.nearest),
+                                   albedo_scale=each(ca.albedo_scale, self),
+                                   asymmetry_scale=each(ca.asymmetry_scale,
+                                                        self))
+
+
+def _cell_widths(z):
+    """Each level's layer thickness for the emission columns [m].
+
+    Layer j is centred on level j and reaches halfway to its neighbours, the
+    top and bottom layers ending at the top level and at z = 0: the cells
+    two_stream's interface temperatures (midpoints) assume. (The C code's
+    shells, ds[j] = z[j-1] - z[j] with ds[0] = ds[1], add a slab above the
+    top and are first order on non-uniform grids.)
+
+    Args:
+        z: (ntau,) level altitudes [m], descending, z[-1] = 0.
+
+    Returns:
+        (ntau,) thicknesses, summing to z[0].
+    """
+    z = np.asarray(z, float)
+    if z.size == 1:
+        return np.zeros(1)
+    edges = np.concatenate([z[:1], 0.5 * (z[1:] + z[:-1]), z[-1:]])
+    return edges[:-1] - edges[1:]
+
+
+def _warn_thick_top(opacity, T, P, z, cols):
+    """Warns if the atmosphere above the grid's top would not be transparent.
+
+    The columns stop at the top level; above it a real atmosphere continues
+    for roughly a scale height H more of optical depth kappa(top) H, which
+    is missing (emission then sees too little of the top). Checked on up to
+    256 of the visible columns' top cells, at every wavelength.
+
+    Args:
+        opacity: The opacity.OpacityTable.
+        T: (nlat, nlon, ntau) temperature [K].
+        P: (nlat, nlon, ntau) pressure [Pa].
+        z: (ntau,) level altitudes [m].
+        cols: Visible column indices.
+    """
+    if z.size < 2:
+        return
+    t0 = np.asarray(T)[:, cols, 0].reshape(-1)
+    p0 = np.asarray(P)[:, cols, 0].reshape(-1)
+    p1 = np.asarray(P)[:, cols, 1].reshape(-1)
+    pick = np.linspace(0, t0.size - 1, min(t0.size, 256)).astype(int)
+    t0, p0, p1 = t0[pick], p0[pick], p1[pick]
+    # Scale height at the top, from the top layer.
+    h = (z[0] - z[1]) / np.log(np.maximum(p1 / p0, 1.0 + 1e-12))
+    temps = np.asarray(opacity.temperatures, float)
+    lp_nodes = np.asarray(opacity.pressures_log10, float)
+
+    def bracket(nodes, x):
+        i = np.clip(np.searchsorted(nodes, x) - 1, 0, nodes.size - 2)
+        f = np.clip((x - nodes[i]) / (nodes[i + 1] - nodes[i]), 0.0, 1.0)
+        return i, f
+
+    i, f = bracket(temps, t0)
+    k, g = bracket(lp_nodes, np.log10(p0))
+    # Below the table's lowest pressure kappa falls with P, as in the
+    # lookups themselves.
+    shift = np.asarray(
+        opacity_lookup.low_pressure_log10_shift(lp_nodes, np.log10(p0)),
+        float)
+    nw = np.size(opacity.lambdas)
+    thick = np.zeros(nw, bool)
+    worst = 0.0
+    for a in range(0, nw, 4096):
+        sl = slice(a, min(nw, a + 4096))
+        tab = np.asarray(opacity.log10_kappa[..., sl], float)
+        lk = (
+            (1 - f)[:, None] *
+            ((1 - g)[:, None] * tab[i, k] + g[:, None] * tab[i, k + 1]) +
+            f[:, None] *
+            ((1 - g)[:, None] * tab[i + 1, k] + g[:, None] * tab[i + 1, k + 1])
+        ) + shift[:, None]
+        tau = (10.0**lk * h[:, None]).max(axis=0)
+        thick[sl] = tau > 0.1
+        worst = max(worst, float(tau.max()))
+    if thick.any():
+        log.warn_once(_logger,
+                      'emission: above the grid\'s top the atmosphere would '
+                      'still have optical depth up to %.2g (more than 0.1 at '
+                      '%d of %d wavelengths), which the columns leave out: '
+                      'those wavelengths see too little of the top. Extend '
+                      'it upward: atm.extend_top(scale_heights).',
+                      worst,
+                      int(thick.sum()),
+                      nw,
+                      key=('emission thick top', log.magnitude(worst),
+                           log.magnitude(int(thick.sum()), 4.0)))
+
+
+def _doppler_edge(opacity, u, v, r_top, rotation_period_days, doppler, wind,
+                  rotation):
+    """Returns (lo, hi): the table pixels at each end Doppler can't fill.
+
+    A lookup shifted by up to v_max (the fastest wind plus the equatorial
+    rotation speed at the top: a bound known before the run, the same for
+    every phase) can fall off the table within ln(1 + v_max / c) of either
+    end, where the table has no data.
+    """
+    if not doppler:
+        return (0, 0)
+    v_max = 0.0
+    if wind:
+        v_max += float(np.sqrt(np.asarray(u)**2 + np.asarray(v)**2).max())
+    if rotation:
+        v_max += 2 * np.pi * r_top / (rotation_period_days * 86400.0)
+    shift = np.log1p(v_max / constants.C)
+    lnw = np.log(np.asarray(opacity.lambdas, float))
+    if lnw.size < 2 or shift == 0:
+        return (0, 0)
+    return (int(np.ceil(shift / (lnw[1] - lnw[0]))),
+            int(np.ceil(shift / (lnw[-1] - lnw[-2]))))
+
+
+def _r_emit(atmosphere,
+            opacity,
+            r_star,
+            r_planet,
+            phase,
+            clouds,
+            emitting_radius,
+            doppler_kw,
+            dtype,
+            max_memory_gb=None,
+            need_radii=True,
+            return_rays=False):
+    """Returns setup()'s ((nw,) emitting radius, (nw,) limb sums or None,
+    the limb rays or None).
+
+    emitting_radius may also be a tuple (radii, limb[, rays]) computed
+    beforehand (phase_curve does, for all phases at once).
+
+    Raises:
+        ValueError: If emitting_radius is an array that is not (nw,) finite
+            positive radii.
+    """
+    nw = np.asarray(opacity.lambdas).size
+    if isinstance(emitting_radius, str):
+        res = _emitting_geometry(atmosphere,
+                                 opacity,
+                                 r_star,
+                                 r_planet, [phase],
+                                 clouds,
+                                 emitting_radius,
+                                 max_memory_gb=max_memory_gb,
+                                 doppler_kw=doppler_kw,
+                                 dtype=dtype,
+                                 need_radii=need_radii,
+                                 return_rays=return_rays)
+        radii, limb = res[0], res[1]
+        return (radii[0], None if limb is None else limb[0],
+                res[2][0] if return_rays else None)
+    if isinstance(emitting_radius, tuple):
+        return tuple(emitting_radius) + (None,) * (3 - len(emitting_radius))
+    r = np.asarray(emitting_radius, float)
+    if r.shape != (nw,) or not np.all(np.isfinite(r) & (r > 0)):
+        raise ValueError(f'emitting_radius as radii must be ({nw},) finite, '
+                         f'positive values [m], not shape {r.shape}')
+    return r.copy(), None, None
+
+
+def setup(atmosphere,
+          opacity,
+          r_star,
+          t_star,
+          phase=180.0,
+          r_planet=None,
+          orbital_distance=None,
+          doppler=False,
+          rotation_period_days=None,
+          wind=True,
+          rotation=True,
+          incident_frac=1.0,
+          wavelength_batch=None,
+          max_memory_gb=None,
+          dtype=np.float32,
+          clouds=None,
+          asymmetry_weighting='scattering',
+          full_solve=False,
+          tab=None,
+          stellar_angle='local',
+          emitting_radius='limb',
+          slant_sampling=True,
+          return_columns=False,
+          verbose=True):
+    """Prepares the Setup for emission().
+
+    The arguments are emission()'s; see there. tab: the device copy of the
+    opacity table from an earlier Setup for the same opacity and dtype
+    (its .tab), to share it instead of making another copy. return_columns:
+    also compute every limb ray's intensity (Setup.limb_rays).
+
+    Returns:
+        A Setup.
+
+    Raises:
+        ValueError: If r_planet can't be determined, Doppler with rotation
+            has no rotation period, asymmetry_weighting is unknown, phase is
+            not a single number, wavelength_batch is not a positive integer,
+            the atmosphere has P <= 0 cells, or an argument is impossible
+            (see _check_spectrum_inputs; with doppler, line-of-sight speeds
+            of 0.01 c or more).
+        RuntimeError: If JAX's float64 support is off.
+    """
+    # (A list, [] for none: passed on, None would mean the atmosphere's.)
+    clouds = transmission.resolve_clouds(atmosphere, clouds)
+    atmosphere.validate()
+    r_star = _as_number('r_star', r_star)
+    t_star = _as_number('t_star', t_star)
+    r_planet = _as_number('r_planet', r_planet, allow_none=True)
+    orbital_distance = _as_number('orbital_distance',
+                                  orbital_distance,
+                                  allow_none=True)
+    max_memory_gb = _check_memory(max_memory_gb)
+    dtype = _check_dtype(dtype)
+    meta_in = getattr(atmosphere, 'meta', {})
+    if r_planet is None:
+        r_planet = meta_in.get('r_bottom')
+        if r_planet is None:
+            raise ValueError(
+                'r_planet not given and the atmosphere has no meta["r_bottom"]')
+    # (From the GCM rotation rate meta['omega'] [rad/s] if not given.)
+    rotation_period_days = doppler_lib.resolve_rotation_period(
+        rotation_period_days, meta_in, doppler and rotation)
+    if not jax.config.jax_enable_x64:
+        raise RuntimeError(
+            'the emission solve needs float64: jax_enable_x64 was turned off '
+            'after importing striker')
+    _check_scalar_phase(phase)
+    phase = float(phase)
+    _check_positive_int('wavelength_batch', wavelength_batch, allow_none=True)
+    if asymmetry_weighting not in ('scattering', 'extinction'):
+        raise ValueError(
+            "asymmetry_weighting must be 'scattering' or 'extinction', "
+            f'not {asymmetry_weighting!r}')
+    if stellar_angle not in ('local', 'phase'):
+        raise ValueError("stellar_angle must be 'local' or 'phase', not "
+                         f'{stellar_angle!r}')
+    if isinstance(emitting_radius,
+                  str) and emitting_radius not in EMITTING_RADII:
+        raise ValueError(f'emitting_radius must be one of {EMITTING_RADII} or '
+                         f'an array of radii [m], not {emitting_radius!r}')
+
+    z = np.asarray(atmosphere.z, float)
+    lat, lon = np.asarray(atmosphere.lat,
+                          float), np.asarray(atmosphere.lon, float)
+    P, T = np.asarray(atmosphere.pressure,
+                      float), np.asarray(atmosphere.temperature, float)
+    u = np.asarray(getattr(atmosphere, 'vel_ew', np.zeros_like(P)), float)
+    v = np.asarray(getattr(atmosphere, 'vel_ns', np.zeros_like(P)), float)
+    if np.any(P <= 0):
+        raise ValueError('atmosphere has P <= 0 cells')
+    ds = _cell_widths(z)
+    radius = r_planet + ds.sum()
+    incident_frac = _incident_frac_grid(incident_frac, lat.size, lon.size)
+    _check_spectrum_inputs(r_star, t_star, r_planet, radius, phase,
+                           orbital_distance, incident_frac)
+    opacity.check_covers(T,
+                         P,
+                         mask=getattr(atmosphere, 'native_mask', None),
+                         verbose=verbose)
+
+    # (nlat, nlon, ntau)
+    dl = geometry.emission_path_length(ds, r_planet, lat[:, None], lon[None, :],
+                                       phase)
+    weight, solid = flux.projected_area_weights(lat, lon, phase)
+    vis, nvis = _padded_visible(weight)
+    _warn_thick_top(opacity, T, P, z, vis[:nvis])
+    # Each visible column's cells, where its ray crosses each level.
+    ray = _RaySampler(lat, lon, vis, r_planet + z, r_planet, phase,
+                      slant_sampling)
+    T_cells, P_cells = ray(T), ray(P, log_space=True)
+    v_los = None
+    if doppler:
+        # The ray's own angles at each level (the C code's theta_lat_solid /
+        # phi_lon_solid at that level's radius): the projection of the
+        # winds and rotation there. (Using the top-of-atmosphere angles at
+        # every level made rotation r_planet / R_top too slow.)
+        v_los = jnp.asarray(
+            doppler_lib.line_of_sight_velocity(ray(u),
+                                               ray(v),
+                                               np.degrees(ray.phi),
+                                               np.degrees(ray.theta),
+                                               np.broadcast_to(
+                                                   z, T_cells.shape),
+                                               r_planet,
+                                               rotation_period_days,
+                                               wind=wind,
+                                               rotation=rotation))
+        doppler_lib.check_line_of_sight_speed(jnp.abs(v_los).max())
+    # An ln-uniform opacity grid lets the Doppler-shifted lookups find their
+    # wavelength bracket arithmetically.
+    lnw = np.log(np.asarray(opacity.lambdas, float))
+    dlnw = (lnw[-1] - lnw[0]) / max(lnw.size - 1, 1)
+    ln_uniform = lnw.size > 2 and np.abs(
+        lnw - lnw[0] - dlnw * np.arange(lnw.size)).max() < 0.25 * dlnw
+    if wavelength_batch is None:
+        if jax.default_backend() == 'cpu':
+            # The solve is memory-bound on a CPU: batching is slower.
+            wavelength_batch = 1
+        else:
+            # float64 arrays per visible cell per wavelength (XLA temporaries,
+            # measured on CPU): ~6 for the pure-absorption path, ~28 for the
+            # full thermal solve, ~54 with the reflected system stacked on.
+            full = full_solve or bool(clouds)
+            if full and orbital_distance is not None:
+                n_arrays = 54
+            elif full:
+                n_arrays = 28
+            else:
+                n_arrays = 6
+            per_wl = n_arrays * T_cells.size * 8
+            budget = 8.0 if max_memory_gb is None else max_memory_gb
+            wavelength_batch = int(max(1, min(64, budget * 1e9 // per_wl)))
+    cloud_arrays = clouds_lib.prepare(clouds, T, P, opacity.wavelength_um)
+    if orbital_distance is not None and cloud_arrays is None:
+        log.warn_once(
+            _logger,
+            'orbital_distance is set but the atmosphere has no clouds: the '
+            'reflected light is exactly 0 (the gas does not scatter; '
+            'Rayleigh scattering is counted as absorption)')
+    r_emit, limb, limb_rays = _r_emit(
+        atmosphere,
+        opacity,
+        r_star,
+        r_planet,
+        phase,
+        clouds,
+        emitting_radius,
+        dict(rotation_period_days=rotation_period_days,
+             wind=wind,
+             rotation=rotation) if doppler else None,
+        dtype,
+        max_memory_gb=max_memory_gb,
+        need_radii=orbital_distance is not None,
+        return_rays=return_columns)
+    return Setup(
+        r_planet=r_planet,
+        rotation_period_days=rotation_period_days,
+        radius=radius,
+        P_full=P,
+        weight=weight,
+        solid=solid,
+        vis=vis,
+        nvis=nvis,
+        nlon=lon.size,
+        phase=phase,
+        incident_frac=incident_frac[:, vis],
+        mu_0=_stellar_mu(lat, lon[vis], phase, stellar_angle),
+        r_emit=r_emit,
+        limb=limb,
+        edge=_doppler_edge(opacity, u, v, r_planet + z.max(),
+                           rotation_period_days, doppler, wind, rotation),
+        t_star=t_star,
+        r_star=r_star,
+        # No star: no reflected light.
+        orb_sep=float(orbital_distance)
+        if orbital_distance is not None else 1e30,
+        wl=np.asarray(opacity.lambdas, float),
+        tab=tab if tab is not None else [
+            jnp.asarray(x, dtype)
+            for x in (opacity.temperatures, opacity.pressures_log10,
+                      opacity.lambdas, opacity.log10_kappa)
+        ],
+        T=jnp.asarray(T_cells, dtype),
+        T_solve=jnp.asarray(T_cells, jnp.float64),
+        # (Floored: a column cooled far below the table can reach 1e-43 Pa,
+        # which underflows float32. Below the table's lowest pressure the
+        # lookups scale kappa in proportion to P, so the floor only matters
+        # where kappa is ~1e-25 of its value at the table's edge.)
+        P=jnp.asarray(np.maximum(P_cells, 1e-30), dtype),
+        dl=jnp.asarray(np.asarray(dl)[:, vis], dtype),
+        v_los=v_los,
+        clouds=ray.clouds(cloud_arrays),
+        dtype=dtype,
+        limb_rays=limb_rays,
+        opts=Options(batch_size=int(wavelength_batch),
+                     ln_uniform=bool(ln_uniform),
+                     full_solve=bool(full_solve),
+                     reflected=orbital_distance is not None,
+                     g0_weighting=asymmetry_weighting))
+
+
+def visible_size(nlon):
+    """The fixed size the visible-column set is padded to.
+
+    ceil(nlon / 2) + 1: the most columns a hemisphere (both edges
+    included) can hold on a uniform grid.
+
+    Args:
+        nlon: Number of longitudes in the grid.
+
+    Returns:
+        The padded size, at most nlon.
+    """
+    return min(nlon, -(-nlon // 2) + 1)
+
+
+def _padded_visible(weight):
+    """The visible columns, padded to visible_size by repeating the last.
+
+    Args:
+        weight: (nlat, nlon) disc weights.
+
+    Returns:
+        (vis, nvis): the padded column indices and the number of real ones.
+
+    Raises:
+        ValueError: If no column is visible.
+    """
+    weight = np.asarray(weight)
+    vis = np.flatnonzero(weight.any(axis=0))
+    if vis.size == 0:
+        raise ValueError('no longitude column is visible at this phase')
+    size = max(visible_size(weight.shape[1]), vis.size)
+    return np.concatenate([vis, np.repeat(vis[-1:], size - vis.size)]), vis.size
+
+
+def _check_positive_int(name, value, allow_none=False):
+    """Raises ValueError unless value is a positive integer (or None)."""
+    if value is None and allow_none:
+        return
+    if (isinstance(value, bool) or not isinstance(value, (int, np.integer)) or
+            value <= 0):
+        raise ValueError(f'{name} must be a positive integer, not {value!r}')
+
+
+def _as_number(name, value, allow_none=False):
+    """Returns value as a float, or raises ValueError unless it is a single
+    real number (or None, if allowed)."""
+    if value is None and allow_none:
+        return None
+    if isinstance(value, (bool, str)) or np.ndim(value) != 0 or np.iscomplexobj(
+            value):
+        raise ValueError(f'{name} must be a single number, not {value!r}')
+    try:
+        return float(value)
+    except (TypeError, ValueError) as err:
+        raise ValueError(f'{name} must be a single number, not '
+                         f'{value!r}') from err
+
+
+def _check_memory(max_memory_gb):
+    """Raises ValueError unless max_memory_gb is None or finite and > 0."""
+    if max_memory_gb is None:
+        return None
+    gb = _as_number('max_memory_gb', max_memory_gb)
+    if not np.isfinite(gb) or gb <= 0:
+        raise ValueError('max_memory_gb must be a finite, positive number of '
+                         f'GB, not {max_memory_gb!r}')
+    return gb
+
+
+def _check_dtype(dtype):
+    """Returns dtype as float32 or float64, or raises ValueError."""
+    try:
+        dt = np.dtype(dtype)
+    except TypeError as err:
+        raise ValueError(f'dtype must be np.float32 or np.float64, not '
+                         f'{dtype!r}') from err
+    if dt not in (np.dtype(np.float32), np.dtype(np.float64)):
+        raise ValueError(f'dtype must be np.float32 or np.float64, not {dt}')
+    return dt.type
+
+
+def _check_keywords(where, kw, exclude=()):
+    """Raises TypeError naming where for keywords emission() doesn't take."""
+    allowed = set(inspect.signature(emission).parameters) - {
+        'atmosphere', 'opacity', 'r_star', 't_star'
+    } - set(exclude)
+    bad = sorted(set(kw) - allowed)
+    if bad:
+        raise TypeError(f'{where}() got unexpected keyword argument(s) '
+                        f'{", ".join(map(repr, bad))} (it takes emission()\'s '
+                        f'keywords: {", ".join(sorted(allowed))})')
+
+
+def _check_phase(phase):
+    """Checks an emission phase [deg] (a single number).
+
+    Warns (once) about phases that look like a fraction of the orbit or
+    radians.
+
+    Raises:
+        ValueError: If phase is not finite.
+    """
+    if not np.isfinite(phase):
+        raise ValueError(f'phase must be finite [deg], not {phase!r}')
+    if 0 < phase <= 1 or abs(phase - np.pi) < 1e-3:
+        log.warn_once(
+            _logger, 'phase=%g: emission phases are in degrees (180 = '
+            'secondary eclipse, 0 = transit); is it a fraction of the orbit '
+            'or in radians?', phase)
+
+
+def _check_spectrum_inputs(r_star, t_star, r_planet, radius, phase,
+                           orbital_distance, incident_frac):
+    """Checks the arguments of an emission calculation.
+
+    Impossible values raise; suspicious ones (likely unit mistakes) are
+    logged as warnings, once each.
+
+    Args:
+        r_star: Stellar radius [m].
+        t_star: Stellar temperature [K].
+        r_planet: Radius of z = 0 [m].
+        radius: Radius of the top of the atmosphere [m].
+        phase: Orbital phase [deg].
+        orbital_distance: Star-planet separation [m], or None.
+        incident_frac: The incident-flux factor, (nlat, nlon).
+
+    Raises:
+        ValueError: If r_star, r_planet or t_star is not a finite positive
+            number, the planet is not smaller than the star, the phase is
+            not finite, orbital_distance is not finite or not larger than
+            r_star, or incident_frac is not in [0, 1].
+    """
+    flux.check_star_and_planet(r_star, r_planet, radius)
+    if not np.isfinite(t_star) or t_star <= 0:
+        raise ValueError(f't_star must be a finite, positive temperature [K], '
+                         f'not {t_star!r}')
+    if t_star < 100.0:
+        raise ValueError(f't_star={t_star!r} K is not a star\'s temperature: '
+                         'is it in kK? (t_star is in kelvin)')
+    if not PLAUSIBLE_T_STAR[0] <= t_star <= PLAUSIBLE_T_STAR[1]:
+        log.warn_once(_logger,
+                      't_star=%g K is outside %g-%g K: is it in kelvin?',
+                      t_star, *PLAUSIBLE_T_STAR)
+    _check_phase(phase)
+    if orbital_distance is not None:
+        if not np.isfinite(orbital_distance) or orbital_distance <= r_star:
+            raise ValueError(
+                f'orbital_distance={orbital_distance!r} m is not larger than '
+                f'r_star={r_star:.4g} m: is it in metres? (1 AU = '
+                '1.496e11 m)')
+        if orbital_distance < PLAUSIBLE_ORBITAL_DISTANCE:
+            log.warn_once(
+                _logger, 'orbital_distance=%g m is below %g m; is it in '
+                'metres? (1 AU = 1.496e11 m)', orbital_distance,
+                PLAUSIBLE_ORBITAL_DISTANCE)
+    if not np.all((incident_frac >= 0) & (incident_frac <= 1)):
+        bad = incident_frac[~((incident_frac >= 0) & (incident_frac <= 1))]
+        raise ValueError(f'incident_frac must be in [0, 1] (a fraction, not '
+                         f'a percentage), not {bad.flat[0]!r}')
+
+
+def _check_output(where, *arrays):
+    """Raises if any of an emission result's arrays is not finite.
+
+    Args:
+        where: The function's name, for the message.
+        *arrays: The result's arrays (fp_fs_ppm, fluxes, deltas, ...).
+
+    Raises:
+        ValueError: If any value is NaN or inf.
+    """
+    for x in arrays:
+        bad = ~np.isfinite(np.asarray(x))
+        if bad.any():
+            raise ValueError(f'{where}: {bad.sum()} of {bad.size} values are '
+                             f'not finite (NaN or inf): {_LIKELY_CAUSES}')
+
+
+def _check_scalar_phase(phase):
+    """Raises ValueError unless phase is a single number."""
+    if np.ndim(phase) != 0:
+        raise ValueError(
+            f'phase must be a single number [deg], not an array of shape '
+            f'{np.shape(phase)}; use phase_curve(..., phases=...) for several')
+
+
+# ---------------------------------------------------------------- kernels
+def _pair_lookup(temperature, pressure, opacity_temperatures,
+                 opacity_pressures_log10):
+    """Finds each cell's (T, P) bracket in the opacity table.
+
+    Returns:
+        (m, q, wt, wp, shift): the T and log P bracket indices, the
+        interpolation weights, and the log10 kappa shift below the table's
+        lowest pressure (opacity.lookup.low_pressure_log10_shift: kappa
+        falls in proportion to P there), each with a trailing axis.
+    """
+    log_p = jnp.log10(pressure)
+    m = opacity_lookup.bracket(opacity_temperatures, temperature)
+    q = opacity_lookup.bracket(opacity_pressures_log10, log_p)
+    wt = opacity_lookup.interp_weight(opacity_temperatures[m],
+                                      opacity_temperatures[m + 1],
+                                      temperature)[..., None]
+    wp = opacity_lookup.interp_weight(opacity_pressures_log10[q],
+                                      opacity_pressures_log10[q + 1],
+                                      log_p)[..., None]
+    shift = opacity_lookup.low_pressure_log10_shift(opacity_pressures_log10,
+                                                    log_p)[..., None]
+    return m, q, wt, wp, shift
+
+
+def _block_kappa(start, n, br, opacity_log10_table):
+    """Opacity at the table's wavelength nodes start..start+n-1.
+
+    Each cell's four (T, P) corner rows are read once for the whole block.
+    Identical to lookup_kappa at the nodes (P first, then T).
+
+    Returns:
+        kappa, shape (n, ...cells..., ntau).
+    """
+    m, q, wt, wp, shift = br
+    # (nT, nP, n)
+    seg = jax.lax.dynamic_slice_in_dim(opacity_log10_table, start, n, axis=2)
+    c0 = seg[m, q] * (1 - wp) + seg[m, q + 1] * wp
+    c1 = seg[m + 1, q] * (1 - wp) + seg[m + 1, q + 1] * wp
+    return jnp.moveaxis(10.0**(c0 * (1 - wt) + c1 * wt + shift), -1, 0)
+
+
+@functools.partial(jax.jit, static_argnames=('opts',))
+def _point_kernel(wls, temperature, temperature_solve, pressure, dl, tab, phase,
+                  incident_frac, mu_0, stellar_temperature, r_star, orb_sep,
+                  v_los, clouds, opts):
+    """Solves one wavelength at a time, looking up opacity per cell.
+
+    The opacity is looked up at each cell's own (Doppler-shifted)
+    wavelength. With clouds, every cell's extinction is gas + clouds, and
+    its single-scattering albedo and asymmetry are
+
+        w0 = sum_c kappa_c albedo_c / kappa_total
+             (the gas absorbs; capped at 1 - 1e-6, where the two-stream
+             formulas are singular)
+        g0 = sum_c kappa_c albedo_c g_c / sum_c kappa_c albedo_c
+             (opts.g0_weighting == 'scattering')
+          or sum_c kappa_c g_c / kappa_total
+             ('extinction': the C code's convention)
+
+    Args:
+        temperature: The cells' temperatures for the opacity lookup.
+        temperature_solve: The same in float64, for the solve.
+        clouds: None, or (fields, bins, albedo_scale, asymmetry_scale) on
+            the cells plus per-wavelength tables (ext, albedo, asymmetry),
+            each (nw, ncloud, nbin) -- mapped over with wls.
+
+    Returns:
+        (thermal, reflected) intensity, each (nw, ...cells...).
+    """
+    f64 = jnp.float64
+    otab = tab
+
+    def gas_kappa(wl):
+        shifted = wl if v_los is None else doppler_lib.doppler_shift_wavelength(
+            wl, v_los)
+        return opacity_lookup.lookup_kappa(*otab, temperature, pressure,
+                                           shifted, opts.ln_uniform)
+
+    if clouds is None:
+
+        def step(wl):
+            dtau = (gas_kappa(wl) * dl).astype(f64)
+            if opts.full_solve:
+                return two_stream.two_stream(dtau,
+                                             0.0,
+                                             0.0,
+                                             temperature_solve,
+                                             wl,
+                                             phase,
+                                             incident_frac,
+                                             stellar_temperature,
+                                             r_star,
+                                             orb_sep,
+                                             reflected=opts.reflected,
+                                             mu_0=mu_0)
+            th = two_stream.thermal_pure_absorption(dtau, temperature_solve,
+                                                    constants.C / wl)
+            return th, jnp.zeros_like(th)
+
+        return jax.lax.map(step, wls, batch_size=opts.batch_size)
+
+    (fields, bins, a_scale, g_scale), (ext_t, alb_t, g_t) = clouds
+    flat_bins = bins.reshape(bins.shape[0], -1)
+
+    def per_cell(table):
+        """Maps (ncloud, nbin) at one wavelength to each cell's own row.
+
+        Returns:
+            (ncloud, ...cells..., ntau).
+        """
+        return jnp.take_along_axis(table, flat_bins,
+                                   axis=1).reshape(fields.shape)
+
+    def step(x):  # pylint: disable=function-redefined
+        wl, ext, alb, g = x
+        k_c = fields * per_cell(ext)
+        k_tot = gas_kappa(wl).astype(f64) + k_c.sum(axis=0)
+        k_sca_c = k_c * jnp.clip(per_cell(alb) * a_scale, 0.0, 1.0)
+        g_c = jnp.clip(per_cell(g) * g_scale, -1.0, 1.0)
+        k_sca = k_sca_c.sum(axis=0)
+        w0 = jnp.minimum(k_sca / jnp.where(k_tot > 0, k_tot, 1.0), 1.0 - 1e-6)
+        if opts.g0_weighting == 'scattering':
+            g0 = (k_sca_c * g_c).sum(axis=0) / jnp.where(k_sca > 0, k_sca, 1.0)
+        else:
+            g0 = (k_c * g_c).sum(axis=0) / jnp.where(k_tot > 0, k_tot, 1.0)
+        return two_stream.two_stream(k_tot * dl,
+                                     w0,
+                                     g0,
+                                     temperature_solve,
+                                     wl,
+                                     phase,
+                                     incident_frac,
+                                     stellar_temperature,
+                                     r_star,
+                                     orb_sep,
+                                     reflected=opts.reflected,
+                                     mu_0=mu_0)
+
+    return jax.lax.map(step, (wls, ext_t, alb_t, g_t),
+                       batch_size=opts.batch_size)
+
+
+@functools.partial(jax.jit, static_argnames=('n', 'batch_size'))
+def _block_kernel(start,
+                  n,
+                  temperature,
+                  temperature_solve,
+                  pressure,
+                  dl,
+                  tab,
+                  batch_size=1):
+    """Thermal intensity at the table's wavelengths start..start+n-1.
+
+    No clouds, no Doppler. temperature is for the opacity lookup,
+    temperature_solve (float64) for the solve.
+
+    Returns:
+        Thermal intensity, (n, ...cells...).
+    """
+    (opacity_temperatures, opacity_pressures_log10, opacity_lambdas,
+     opacity_log10_table) = tab
+    br = _pair_lookup(temperature, pressure, opacity_temperatures,
+                      opacity_pressures_log10)
+    dtau = (_block_kappa(start, n, br, opacity_log10_table) * dl).astype(
+        jnp.float64)
+    wls = jax.lax.dynamic_slice_in_dim(opacity_lambdas, start, n)
+
+    def per_wavelength(x):
+        return two_stream.thermal_pure_absorption(x[0], temperature_solve,
+                                                  constants.C / x[1])
+
+    return jax.lax.map(per_wavelength, (dtau, wls), batch_size=batch_size)
+
+
+@functools.partial(jax.jit, static_argnames=('n', 'batch_size'))
+def _phases_kernel(start,
+                   n,
+                   temperature,
+                   temperature_solve,
+                   pressure,
+                   dl_q,
+                   cols_q,
+                   tab,
+                   batch_size=1):
+    """Thermal intensity for several phases at once.
+
+    The opacity and the interface Planck functions, which don't depend on
+    phase, are computed once for every column; then each phase's visible
+    columns are solved.
+
+    Args:
+        temperature: (nlat, nlon, ntau) temperatures for the opacity lookup.
+        temperature_solve: The same in float64, for the solve.
+        dl_q: (nphase, nlat, V, ntau) each phase's path lengths.
+        cols_q: (nphase, V) each phase's visible columns.
+
+    Returns:
+        Thermal intensity, (n, nphase, nlat, V).
+    """
+    (opacity_temperatures, opacity_pressures_log10, opacity_lambdas,
+     opacity_log10_table) = tab
+    br = _pair_lookup(temperature, pressure, opacity_temperatures,
+                      opacity_pressures_log10)
+    # (n, nlat, nlon, ntau)
+    kappa = _block_kappa(start, n, br, opacity_log10_table)
+    wls = jax.lax.dynamic_slice_in_dim(opacity_lambdas, start, n)
+    t_iface = two_stream.interface_temperatures(temperature_solve)
+
+    def per_wavelength(x):
+        kap, wl = x
+        nu = constants.C / wl
+        b0 = two_stream.planck_nu(nu, t_iface)
+
+        def per_phase(y):
+            dl, cols = y
+            dtau = (kap[:, cols] * dl).astype(jnp.float64)
+            return two_stream.thermal_pure_absorption(dtau,
+                                                      temperature_solve[:,
+                                                                        cols],
+                                                      nu,
+                                                      b0=b0[:, cols])
+
+        return jax.lax.map(per_phase, (dl_q, cols_q))
+
+    return jax.lax.map(per_wavelength, (kappa, wls), batch_size=batch_size)
+
+
+# ---------------------------------------------------- driving the kernels
+def choose_kernel(st, idx):
+    """Chooses the kernel for solve (see the module docstring).
+
+    Args:
+        st: A Setup.
+        idx: Indices of the wavelengths to solve.
+
+    Returns:
+        'block' or 'point'.
+    """
+    whole_table = np.array_equal(idx, np.arange(st.wl.size))
+    if (st.clouds is None and st.v_los is None and not st.opts.full_solve and
+            whole_table):
+        return 'block'
+    return 'point'
+
+
+def _cloud_args(c, sl):
+    """The cloud arguments of _point_kernel for the wavelengths sl."""
+    return ((jnp.asarray(c.fields, jnp.float64), jnp.asarray(c.bins),
+             jnp.asarray(c.albedo_scale), jnp.asarray(c.asymmetry_scale)),
+            tuple(
+                jnp.asarray(np.moveaxis(t[:, :, sl], -1, 0))
+                for t in (c.ext, c.albedo, c.asymmetry)))
+
+
+def _disc_sums(st, intensity, by):
+    """Disc sums of one chunk of visible-column intensities.
+
+    Args:
+        st: A Setup.
+        intensity: (n, nlat, len(st.vis)) intensities; the padding columns
+            (past st.nvis) are dropped.
+        by: None, 'lat', 'lon' or 'column'.
+
+    Returns:
+        (total, groups): the (n,) flux and, with by, each latitude row's or
+        longitude column's share of it, (n, nlat) or (n, nlon) (None
+        without by; the shares sum to total, to rounding); with 'column',
+        every column's intensity, (n, nlat, nlon), 0 behind the limb.
+    """
+    full = np.zeros(intensity.shape[:-1] + (st.nlon,), intensity.dtype)
+    full[..., st.vis[:st.nvis]] = intensity[..., :st.nvis]
+    total = np.asarray(flux.disc_flux(full, st.weight, st.solid))
+    if by is None:
+        return total, None
+    if by == 'column':
+        return total, full
+    weighted = full * np.asarray(st.weight) * (np.pi / st.solid)
+    return total, weighted.sum(axis=-1 if by == 'lat' else -2)
+
+
+def _solve(st, idx, dl=None, batch=500, progress=None, by=None):
+    """solve(), optionally also returning each group's share of the flux.
+
+    Args:
+        st: A Setup.
+        idx: Indices into st.wl of the wavelengths to solve.
+        dl: Path lengths (see solve).
+        batch: Wavelengths per compiled call ('point' kernel).
+        progress: A tqdm bar to update, or None.
+        by: None, or 'lat' / 'lon' for the per-group shares.
+
+    Returns:
+        (thermal, reflected, thermal_groups, reflected_groups): the
+        (len(idx),) fluxes, and with by the (ngroup, len(idx)) shares of
+        each (None without by).
+    """
+    _check_positive_int('batch', batch)
+    dl = st.dl if dl is None else dl
+    idx = np.asarray(idx)
+    nw = st.wl.size
+    # Reflected light only comes from the full solve with a star.
+    want_reflected = st.opts.reflected and (st.clouds is not None or
+                                            st.opts.full_solve)
+    out = {'th': [], 'rf': [], 'gth': [], 'grf': []}
+
+    def add(th, rf, n):
+        total, groups = _disc_sums(st, th, by)
+        out['th'].append(total)
+        out['gth'].append(groups)
+        if want_reflected:
+            total, groups = _disc_sums(st, rf, by)
+        else:
+            total = np.zeros(n)
+            groups = None if groups is None else np.zeros_like(groups)
+        out['rf'].append(total)
+        out['grf'].append(groups)
+        if progress is not None:
+            progress.update(n)
+
+    if choose_kernel(st, idx) == 'block':
+        n = min(BLOCK, nw)
+        for start in range(0, nw, n):
+            # Fixed-size blocks: the last one ends at the table's end.
+            s0 = min(start, nw - n)
+            th = np.asarray(
+                _block_kernel(s0,
+                              n,
+                              st.T,
+                              st.T_solve,
+                              st.P,
+                              dl,
+                              st.tab,
+                              batch_size=st.opts.batch_size))[start - s0:]
+            add(th, None, th.shape[0])
+    else:
+        # Every call gets the same number of wavelengths (one compile): the
+        # last chunk is padded by repeating its last wavelength, and the
+        # padding's results are dropped.
+        size = min(batch, idx.size)
+        for start in range(0, idx.size, size):
+            sl = idx[start:start + size]
+            n = sl.size
+            sl = np.concatenate([sl, np.repeat(sl[-1:], size - n)])
+            clouds = None if st.clouds is None else _cloud_args(st.clouds, sl)
+            th, rf = _point_kernel(jnp.asarray(st.wl[sl],
+                                               st.dtype), st.T, st.T_solve,
+                                   st.P, dl, st.tab, st.phase, st.incident_frac,
+                                   st.mu_0, st.t_star, st.r_star, st.orb_sep,
+                                   st.v_los, clouds, st.opts)
+            add(np.asarray(th)[:n], np.asarray(rf)[:n], n)
+    thermal = np.concatenate(out['th'])
+    reflected = np.concatenate(out['rf'])
+    if by is None:
+        return thermal, reflected, None, None
+    if by == 'column':
+        # (n, nlat, nlon) each.
+        return (thermal, reflected, np.concatenate(out['gth']),
+                np.concatenate(out['grf']))
+    return (thermal, reflected, np.concatenate(out['gth']).T,
+            np.concatenate(out['grf']).T)
+
+
+def solve(st, idx, dl=None, batch=500, progress=None):
+    """Disc-integrated (thermal, reflected) planet flux.
+
+    The disc sum is done per chunk of wavelengths, so only the (len(idx),)
+    fluxes are kept, never every column's intensity at every wavelength.
+
+    Args:
+        st: A Setup.
+        idx: Indices into st.wl of the wavelengths to solve.
+        dl: Path lengths: st.dl (the default), or a modified copy. dtau is
+            proportional to dl, so zeroing dl in some cells removes their
+            dtau -- gas and clouds.
+        batch: Wavelengths per compiled call ('point' kernel).
+        progress: A tqdm bar to update, or None.
+
+    Returns:
+        (thermal, reflected) flux, each (len(idx),).
+    """
+    return _solve(st, idx, dl, batch, progress)[:2]
+
+
+def _fp_fs_ppm(thermal, reflected, st, wl, include_limb=True):
+    """Planet / star flux ratio [ppm].
+
+    The disc-averaged flux is spread over pi st.r_emit^2 (at wl, a subset
+    of st.wl).
+    """
+    f_star = np.pi * np.asarray(
+        two_stream.planck_nu(constants.C / wl, st.t_star))
+    r_emit = np.interp(wl, st.wl, st.r_emit)
+    if st.limb is None:
+        return 1e6 * (thermal + reflected) / f_star * (r_emit / st.r_star)**2
+    if not include_limb:
+        # The disc's columns only (contribution shares of the disc).
+        return 1e6 * (thermal * (st.r_planet / st.r_star)**2 + reflected *
+                      (r_emit / st.r_star)**2) / f_star
+    # The disc's columns (below r_planet) plus the limb rays' own emission;
+    # reflected light spread over r_emit.
+    limb = np.interp(wl, st.wl, st.limb)
+    return 1e6 * (thermal * (st.r_planet / st.r_star)**2 + limb + reflected *
+                  (r_emit / st.r_star)**2) / f_star
+
+
+# ---------------------------------------------------------- user-facing
+def emission(atmosphere,
+             opacity,
+             r_star,
+             t_star,
+             phase=180.0,
+             r_planet=None,
+             orbital_distance=None,
+             doppler=False,
+             rotation_period_days=None,
+             wind=True,
+             rotation=True,
+             incident_frac=1.0,
+             batch=500,
+             wavelength_batch=None,
+             max_memory_gb=None,
+             dtype=np.float32,
+             full_solve=False,
+             clouds=None,
+             asymmetry_weighting='scattering',
+             verbose=True,
+             stellar_angle='local',
+             emitting_radius='limb',
+             slant_sampling=True,
+             return_columns=False):
+    """Thermal emission (+ reflected light) of a 3D atmosphere at one phase.
+
+    fp_fs_ppm is the planet / star flux ratio: the disc's columns (below
+    the bottom of the grid) plus the limb above it (see emitting_radius),
+    over pi B(T_star) pi R_star^2. It is the whole planet's flux at every
+    phase (an eclipse hiding it is not modelled), in the planet's rest
+    frame: with doppler, only the winds and rotation shift the opacities
+    (line-of-sight velocity positive toward the observer, a blueshift); the
+    orbital and systemic velocities are left to you.
+
+    Args:
+        atmosphere: A gcm.Atmosphere.
+        opacity: An opacity.OpacityTable.
+        r_star: Stellar radius [m].
+        t_star: Stellar effective temperature [K] (a blackbody star; also
+            the irradiation for reflected light).
+        phase: Orbital phase [deg]; 180 (default) = secondary eclipse,
+            dayside facing the observer. The visible hemisphere is
+            90 - phase <= lon <= 270 - phase (wrapped), as in the C code.
+        r_planet: Radius of z = 0 [m]. Defaults to
+            atmosphere.meta['r_bottom'].
+        orbital_distance: Star-planet separation [m], for reflected light.
+            Without it the reflected light is not computed (zeros), which
+            skips half of the full solve's work; thermal emission does not
+            depend on it. Only clouds scatter: a clear atmosphere reflects
+            nothing even with orbital_distance (the gas has no scattering
+            albedo; Rayleigh scattering is counted as absorption in the
+            opacity table), so its reflected_flux is exactly 0, and a
+            warning says so.
+        doppler: Shift each column's opacity by its line-of-sight velocity.
+        rotation_period_days: Rotation period for the Doppler shift [days];
+            defaults to one from the atmosphere's meta['omega'].
+        wind: Include the winds in the Doppler shift.
+        rotation: Include the rotation in the Doppler shift.
+        incident_frac: A factor the starlight is scaled by, in [0, 1]: a
+            number, or an (nlat, nlon) array. Default 1: the full stellar
+            flux, each column lit at its own angle (stellar_angle). The C
+            code read a value per column from its input file.
+        batch: Wavelengths per compiled call (memory / progress
+            granularity).
+        wavelength_batch: Wavelengths solved together inside a call:
+            default 1 on a CPU, up to 64 on a GPU within max_memory_gb.
+        max_memory_gb: Memory budget for wavelength_batch on a GPU (default
+            8). Only the visible columns are solved (about half the grid:
+            48 x 49 x 60 cells at phase 180 on a 48 x 96 x 60 grid), and
+            each wavelength in flight needs about 6 float64 arrays of that
+            size for the pure-absorption path (~7 MB), 28 for the full
+            thermal solve (clouds or full_solve; ~32 MB) and 54 with the
+            reflected system stacked on it (clouds and orbital_distance;
+            ~61 MB) -- XLA temporaries measured on a CPU; a GPU's can
+            differ. phase_curve's shared kernel also holds every column's
+            opacity for a block of 64 wavelengths, and every column's
+            interface Planck functions per wavelength in flight. It is also
+            the budget of the transmission model behind emitting_radius
+            ('limb', 'tau=2/3', 'transit'; default 2 GB there): raise it if
+            that model reports needing more (e.g. many levels in float64).
+        dtype: Precision of the opacity lookup (default float32; ~1e-6
+            relative). The solve is always float64.
+        full_solve: Run the tridiagonal solves even without scattering, as
+            the C code does (the result is the same to rounding; for
+            like-for-like benchmarks).
+        clouds: None (default): the atmosphere's own clouds
+            (atmosphere.clouds: gcm.read_rm attaches the GCM's only with
+            clouds=True; atmospheres are cloud-free otherwise). [] or
+            False: none. Or a clouds.Cloud / clouds.BinnedCloud or a list,
+            used instead. Their extinction adds to the gas's in each cell,
+            and the mixture's single-scattering albedo and asymmetry go to
+            the full two-stream solve. Not Doppler-shifted.
+        asymmetry_weighting: How clouds' asymmetry parameters combine:
+            'scattering' (default; each cloud weighted by its scattering
+            coefficient) or 'extinction' (by extinction over the total, gas
+            included, as the C code -- which dilutes g wherever the gas
+            absorbs).
+        verbose: Show a progress bar.
+        stellar_angle: The star's zenith angle in the reflected-light
+            boundary condition: 'local' (default) each column's own,
+            cos(lat) cos(lon), so nightside columns get no starlight and
+            reflected light fades smoothly toward quadrature; 'phase' the C
+            code's single angle for the whole disc, cos(180 deg - phase),
+            which leaves no reflected light at all from quadrature (90 deg)
+            to transit.
+        emitting_radius: How the atmosphere above the bottom of the grid
+            (outside the disc whose columns are solved) is counted. 'limb'
+            (default): every limb ray (the transmission rays at this phase)
+            emits along its chord, integrated through the atmosphere. Pure
+            absorption: clouds on the limb count only by their extinction
+            (their albedo and asymmetry are not used there, so a scattering
+            cloud emits on the limb as a black absorber would; this matters
+            most near transit, where the limb can be most of Fp/Fs at short
+            wavelengths), an opaque deck is a very large extinction below
+            its top, the gas's opacity is blended between cells in log
+            kappa, and reflected light is spread over the 'tau=2/3' radius.
+            The transmission model behind it is kept between calls with the
+            same grid, phases and opacity table contents (MODEL_CACHE_SIZE,
+            MODEL_CACHE_MAX_GB, clear_model_cache). Otherwise the
+            disc-averaged flux is spread over pi R_emit(lambda)^2:
+            'tau=2/3' where the limb's chord optical depth reaches 2/3;
+            'transit' the planet's silhouette at this phase (exact for an
+            isothermal atmosphere); 'top' the top of the grid (too bright
+            when the grid extends far above where the atmosphere turns
+            transparent); or an (nw,) array of radii [m]. emitting_radius_m
+            reports the radius the thermal flux is effectively spread
+            over.
+        slant_sampling: True (default): each column's cells are taken where
+            its line of sight actually crosses each level (latitude and
+            longitude drift toward the sub-observer point with height;
+            fields interpolated bilinearly there, as the C code does).
+            False: each column's own vertical profile (cheaper phase
+            curves, whose opacities can then be shared between phases;
+            biased by a few % in extended 3D atmospheres).
+        return_columns: Also return what the disc is made of, for eclipse
+            mapping or your own disc integrals: every column's thermal and
+            reflected intensity (column_thermal / column_reflected,
+            (nw, nlat, nlon), 0 behind the limb) and projected area
+            (column_area_m2), and with emitting_radius='limb' every limb
+            ray's intensity (limb_intensity, (2 [evening, morning], nlat,
+            ntau, nw)) and area (limb_area_m2, (nlat, ntau) per limb), so
+            that F_p d^2 = sum(I_col A_col) + sum(I_limb A_limb) (+
+            reflected light over the 'tau=2/3' radius). Holds nw x nlat x
+            nlon values: for modest wavelength counts.
+
+    Returns:
+        An EmissionSpectrum.
+
+    Raises:
+        ValueError: For impossible arguments: r_star, r_planet or t_star
+            not finite and positive, a planet not smaller than the star, a
+            non-finite phase, orbital_distance not larger than r_star,
+            incident_frac outside [0, 1], a rotation period (or
+            meta['omega']) not finite and positive, or with doppler
+            line-of-sight speeds of 0.01 c or more; or if the spectrum is
+            not finite. Suspicious but possible values (likely unit
+            mistakes) are logged as warnings instead. Also as setup().
+    """
+    t0 = time.time()
+    _check_positive_int('batch', batch)
+    st = setup(atmosphere,
+               opacity,
+               r_star,
+               t_star,
+               phase,
+               r_planet=r_planet,
+               orbital_distance=orbital_distance,
+               doppler=doppler,
+               rotation_period_days=rotation_period_days,
+               wind=wind,
+               rotation=rotation,
+               incident_frac=incident_frac,
+               wavelength_batch=wavelength_batch,
+               max_memory_gb=max_memory_gb,
+               dtype=dtype,
+               clouds=clouds,
+               asymmetry_weighting=asymmetry_weighting,
+               full_solve=full_solve,
+               stellar_angle=stellar_angle,
+               emitting_radius=emitting_radius,
+               slant_sampling=slant_sampling,
+               return_columns=return_columns,
+               verbose=verbose)
+    columns = None
+    if return_columns:
+        columns = st.limb_rays if st.limb_rays is not None else False
+    return _spectrum(st,
+                     opacity,
+                     batch,
+                     verbose,
+                     t0,
+                     columns=columns,
+                     doppler=doppler,
+                     wind=wind,
+                     rotation=rotation,
+                     emitting_radius=emitting_radius,
+                     stellar_angle=stellar_angle,
+                     orbital_distance=orbital_distance)
+
+
+def _equivalent_radius(thermal, st, wl):
+    """The radius Fp/Fs effectively spreads the thermal flux over [m].
+
+    st.r_emit without limb sums; with them, sqrt(r_planet^2 + limb r_star^2
+    / thermal): the disc plus the limb's own emission.
+    """
+    r_emit = np.interp(wl, st.wl, st.r_emit)
+    if st.limb is None:
+        return r_emit
+    limb = np.interp(wl, st.wl, st.limb)
+    t = np.where(thermal > 0, thermal, np.inf)
+    return np.sqrt(st.r_planet**2 + limb * st.r_star**2 / t)
+
+
+def _spectrum(st, opacity, batch, verbose, t0, columns=None, **meta_kw):
+    """Solves a Setup at every wavelength: emission()'s EmissionSpectrum.
+
+    meta_kw: the run's options recorded in meta (doppler, wind, rotation,
+    emitting_radius, stellar_angle, orbital_distance). columns: None, or
+    the limb rays (Setup.limb_rays, or False for none) to return every
+    column's and limb ray's intensity too.
+    """
+    wl = st.wl
+    with tqdm.tqdm(total=wl.size,
+                   desc=f'emission, phase {st.phase:g}',
+                   unit='wavelength',
+                   disable=not verbose) as bar:
+        c_th = c_rf = None
+        if columns is None:
+            f_th, f_rf = solve(st,
+                               np.arange(wl.size),
+                               batch=batch,
+                               progress=bar)
+        else:
+            f_th, f_rf, c_th, c_rf = _solve(st,
+                                            np.arange(wl.size),
+                                            None,
+                                            batch,
+                                            bar,
+                                            by='column')
+    fp_fs = _fp_fs_ppm(f_th, f_rf, st, wl)
+    _check_output('emission', fp_fs, f_th, f_rf)
+    radius = meta_kw.pop('emitting_radius')
+    # Doppler: drop the end pixels whose shifted lookups could leave the
+    # table (they would be extrapolated, silently).
+    lo, hi = st.edge
+    if lo + hi >= wl.size:
+        raise ValueError(
+            f'with Doppler shifts the outer {lo} + {hi} wavelengths at the '
+            f'ends of the opacity table are unreliable, but it has only '
+            f'{wl.size}: use a wider table')
+    keep = slice(lo, wl.size - hi)
+    if lo or hi:
+        # DEBUG: it would repeat on every call (the counts are in meta).
+        _logger.debug(
+            'doppler: dropped %d + %d wavelengths at the ends of the opacity '
+            'table, which the largest possible shift would read beyond', lo,
+            hi)
+    meta = dict(mode='emission',
+                phase=float(st.phase),
+                rotation_period_days=st.rotation_period_days,
+                r_planet=float(st.r_planet),
+                r_top=float(st.radius),
+                emitting_radius=radius if isinstance(radius, str) else 'given',
+                r_star=float(st.r_star),
+                t_star=float(st.t_star),
+                n_wavelength=int(wl.size),
+                grid=list(st.P_full.shape),
+                opacity=copy.deepcopy(opacity.meta),
+                wavelength_batch=st.opts.batch_size,
+                clouds=[] if st.clouds is None else st.clouds.names,
+                n_visible_columns=int(
+                    np.count_nonzero(np.asarray(st.weight).sum(0))),
+                doppler_edge_pixels_trimmed=[lo, hi],
+                **_blend_meta(radius,
+                              meta_kw.get('orbital_distance') is not None),
+                **meta_kw)
+    meta['seconds'] = time.time() - t0
+    extra = {}
+    if columns is not None:
+        extra = dict(column_thermal=c_th[keep],
+                     column_reflected=c_rf[keep],
+                     column_area_m2=np.asarray(st.weight) *
+                     (np.pi / float(st.solid)) * st.r_planet**2)
+        if columns:
+            rays, area = columns
+            extra.update(limb_intensity=rays[..., keep], limb_area_m2=area)
+    return results.EmissionSpectrum(opacity.wavelength_um[keep].copy(),
+                                    fp_fs[keep],
+                                    f_th[keep],
+                                    f_rf[keep],
+                                    meta,
+                                    emitting_radius_m=_equivalent_radius(
+                                        f_th, st, wl)[keep].copy(),
+                                    **extra)
+
+
+def phase_curve(atmosphere,
+                opacity,
+                r_star,
+                t_star,
+                phases=None,
+                verbose=True,
+                **emission_kw):
+    """Emission spectra around the orbit: emission() at each phase.
+
+    With slant_sampling=False and without clouds, Doppler shifts or
+    full_solve, the opacities and Planck functions (which then don't depend
+    on phase) are computed once and shared by all phases (~1.4x faster);
+    otherwise each phase is solved on its own (the compiled solver and one
+    copy of the opacity table are reused). Assumes an edge-on orbit, and
+    does not model the eclipse itself: the planet's flux is reported at
+    every phase, including those where the star hides it.
+
+    The default emitting_radius='limb' integrates every limb ray at every
+    phase, which costs several times the disc's columns at low spectral
+    resolution (its cost grows as the number of levels squared or faster);
+    for quick looks, emitting_radius='top' (too bright where the grid
+    extends far above the photosphere) or 'transit' is much cheaper. A
+    phase curve of 24 or more phases, or on 100 or more levels, with 'limb'
+    logs that hint.
+
+    The emitting radius (the limb rays, with 'limb') is computed for every
+    phase first, before the progress bar starts, which then counts only the
+    disc solves. meta['seconds'] is the whole call's wall time, and
+    meta['emitting_radius_seconds'] the first stage's.
+
+    Args:
+        atmosphere: A gcm.Atmosphere.
+        opacity: An opacity.OpacityTable.
+        r_star: Stellar radius [m].
+        t_star: Stellar effective temperature [K].
+        phases: Orbital phases [deg] (0 = transit, nightside facing the
+            observer; 180 = secondary eclipse). Default every 15 deg, 0 to
+            345.
+        verbose: Show a progress bar.
+        **emission_kw: emission()'s keywords. With return_columns=True,
+            each phase's columns and limb rays as emission() returns them.
+
+    Returns:
+        A PhaseCurve; with return_columns=True, a tuple (PhaseCurve, list of
+        one EmissionSpectrum per phase, each with its column_* and limb_*
+        arrays).
+
+    Raises:
+        TypeError: If phase= is given (use phases=).
+        ValueError: If phases is empty or not one-dimensional; as
+            emission(), at any phase.
+    """
+    if 'phase' in emission_kw:
+        raise TypeError('phase_curve takes phases=[...] (a list of phases), '
+                        'not phase=')
+    _check_keywords('phase_curve', emission_kw)
+    _check_positive_int('batch', emission_kw.get('batch', 500))
+    r_star = _as_number('r_star', r_star)
+    t_star = _as_number('t_star', t_star)
+    _check_memory(emission_kw.get('max_memory_gb'))
+    if 'dtype' in emission_kw:
+        emission_kw['dtype'] = _check_dtype(emission_kw['dtype'])
+    return_columns = bool(emission_kw.pop('return_columns', False))
+    # None: the atmosphere's own clouds (transmission.resolve_clouds).
+    emission_kw['clouds'] = transmission.resolve_clouds(
+        atmosphere, emission_kw.get('clouds'))
+    t0 = time.time()
+    try:
+        phases = np.arange(0.0, 360.0,
+                           15.0) if phases is None else np.asarray(
+                               phases, float)
+    except (TypeError, ValueError) as err:
+        raise ValueError('phases must be a list of numbers [deg], not '
+                         f'{phases!r}') from err
+    if phases.ndim > 1 or phases.size == 0:
+        raise ValueError('phases must be a non-empty 1-D list of phases '
+                         f'[deg], not shape {phases.shape}')
+    if not np.all(np.isfinite(phases)):
+        raise ValueError(f'phases must be finite [deg], not {phases!r}')
+    phases = np.atleast_1d(phases)
+    # The emitting radius for every phase at once: one transmission model
+    # and one compile, not one per phase.
+    radius = emission_kw.pop('emitting_radius', 'limb')
+    nz = np.size(atmosphere.z)
+    if (verbose and isinstance(radius, str) and radius == 'limb' and
+            (phases.size >= 24 or nz >= 100)):
+        _logger.info(
+            "phase_curve: emitting_radius='limb' integrates every limb ray "
+            'at each of %d phases on %d levels, which dominates the cost; '
+            "emitting_radius='top' or 'transit' is much faster for a quick "
+            'look', phases.size, nz)
+    method = radius if isinstance(radius, str) else 'given'
+    if isinstance(radius, str):
+        r_planet = emission_kw.get('r_planet')
+        if r_planet is None:
+            r_planet = getattr(atmosphere, 'meta', {}).get('r_bottom')
+        if r_planet is None:
+            raise ValueError('r_planet not given and the atmosphere has no '
+                             'meta["r_bottom"]')
+        doppler_kw = None
+        if emission_kw.get('doppler'):
+            doppler_kw = dict(
+                rotation_period_days=doppler_lib.resolve_rotation_period(
+                    emission_kw.get('rotation_period_days'),
+                    getattr(atmosphere, 'meta', {}),
+                    emission_kw.get('rotation', True)),
+                wind=emission_kw.get('wind', True),
+                rotation=emission_kw.get('rotation', True))
+        t_geometry = time.time()
+        res = _emitting_geometry(
+            atmosphere,
+            opacity,
+            r_star,
+            r_planet,
+            phases,
+            emission_kw.get('clouds'),
+            radius,
+            max_memory_gb=emission_kw.get('max_memory_gb'),
+            doppler_kw=doppler_kw,
+            dtype=emission_kw.get('dtype', np.float32),
+            need_radii=emission_kw.get('orbital_distance') is not None,
+            return_rays=return_columns)
+        radii, limbs = res[0], res[1]
+        rays = res[2] if return_columns else [None] * phases.size
+        geometry_seconds = time.time() - t_geometry
+        if verbose and method != 'top':
+            _logger.info(
+                'phase_curve: emitting_radius=%r for %d phases took %.1f s; '
+                'now the disc', method, phases.size, geometry_seconds)
+    else:
+        radii = np.broadcast_to(np.asarray(radius, float),
+                                (phases.size, np.size(opacity.lambdas)))
+        limbs, rays = None, [None] * phases.size
+        geometry_seconds = 0.0
+    # Per phase: (radii, limb sums or None, limb rays or None), as setup()
+    # takes them.
+    per_phase = [(r, None if limbs is None else limbs[k], rays[k])
+                 for k, r in enumerate(radii)]
+    if not (emission_kw.get('doppler') or emission_kw.get('full_solve') or
+            emission_kw.get('clouds') or return_columns or
+            emission_kw.get('slant_sampling', True)):
+        pc = _phase_curve_shared(atmosphere, opacity, r_star, t_star, phases,
+                                 per_phase, method, verbose, t0,
+                                 **emission_kw)
+        pc.meta['emitting_radius_seconds'] = geometry_seconds
+        return pc
+    batch = emission_kw.pop('batch', 500)
+    meta_kw = dict(doppler=emission_kw.get('doppler', False),
+                   wind=emission_kw.get('wind', True),
+                   rotation=emission_kw.get('rotation', True),
+                   stellar_angle=emission_kw.get('stellar_angle', 'local'),
+                   orbital_distance=emission_kw.get('orbital_distance'))
+    out, tab = [], None
+    with tqdm.tqdm(phases,
+                   desc='phase curve',
+                   unit='phase',
+                   disable=not verbose) as bar:
+        for ph, r in zip(bar, per_phase):
+            t_ph = time.time()
+            # One device copy of the opacity table for every phase.
+            st = setup(atmosphere,
+                       opacity,
+                       r_star,
+                       t_star,
+                       float(ph),
+                       tab=tab,
+                       emitting_radius=r,
+                       verbose=verbose and tab is None,
+                       **emission_kw)
+            tab = st.tab
+            columns = None
+            if return_columns:
+                columns = r[2] if r[2] is not None else False
+            out.append(
+                _spectrum(st,
+                          opacity,
+                          batch,
+                          False,
+                          t_ph,
+                          columns=columns,
+                          emitting_radius=method,
+                          **meta_kw))
+            del st
+    meta = {
+        k: copy.deepcopy(v)
+        for k, v in out[0].meta.items()
+        if k not in ('phase', 'seconds', 'n_visible_columns')
+    }
+    meta.update(mode='phase_curve',
+                seconds=time.time() - t0,
+                emitting_radius_seconds=geometry_seconds,
+                per_phase=[
+                    dict(seconds=e.meta['seconds'],
+                         n_visible_columns=e.meta['n_visible_columns'])
+                    for e in out
+                ])
+    pc = results.PhaseCurve(phases,
+                            out[0].wavelength_um.copy(),
+                            np.stack([e.fp_fs_ppm for e in out]),
+                            np.stack([e.thermal_flux for e in out]),
+                            np.stack([e.reflected_flux for e in out]),
+                            meta,
+                            emitting_radius_m=np.stack(
+                                [e.emitting_radius_m for e in out]))
+    if return_columns:
+        return pc, out
+    return pc
+
+
+# Phases per call of the 'phases' kernel in phase_curve: each phase's setup
+# and path lengths are held only while its group runs.
+PHASE_GROUP = 24
+
+
+def _phase_curve_shared(atmosphere,
+                        opacity,
+                        r_star,
+                        t_star,
+                        phases,
+                        radii,
+                        method,
+                        verbose,
+                        t0,
+                        batch=500,
+                        **kw):
+    """phase_curve with the 'phases' kernel.
+
+    Gives the same numbers as emission() at each phase. The phases go
+    through the kernel in groups of PHASE_GROUP (the last padded by
+    repeating its final phase, so every group shares one compile); memory
+    does not grow with the number of phases. batch is accepted only so that
+    it is not passed on to setup(); the 'phases' kernel always handles BLOCK
+    wavelengths per call (it is still validated).
+    """
+    _check_positive_int('batch', batch)
+    # One device copy of the opacity table, shared by every phase.
+    st0 = setup(atmosphere,
+                opacity,
+                r_star,
+                t_star,
+                float(phases[0]),
+                emitting_radius=radii[0],
+                verbose=verbose,
+                **kw)
+    eq_radius = np.empty((phases.size, st0.wl.size))
+    T_solve = np.asarray(atmosphere.temperature, float)
+    T = jnp.asarray(T_solve, st0.dtype)
+    T_solve = jnp.asarray(T_solve, jnp.float64)
+    P = jnp.asarray(np.asarray(atmosphere.pressure, float), st0.dtype)
+    nw = st0.wl.size
+    n = min(BLOCK, nw)
+    nq = phases.size
+    group = min(PHASE_GROUP, nq)
+    thermal = np.empty((nq, nw))
+    fp_fs = np.empty((nq, nw))
+    n_visible = []
+    with tqdm.tqdm(total=nw * nq,
+                   desc=f'phase curve, {nq} phases',
+                   unit='wavelength',
+                   disable=not verbose) as bar:
+        for g0 in range(0, nq, group):
+            idx = np.minimum(np.arange(g0, g0 + group), nq - 1)
+            sts = [
+                st0 if k == 0 else setup(atmosphere,
+                                         opacity,
+                                         r_star,
+                                         t_star,
+                                         float(phases[k]),
+                                         tab=st0.tab,
+                                         emitting_radius=radii[k],
+                                         verbose=False,
+                                         **kw) for k in idx
+            ]
+
+            V = max([visible_size(st0.nlon)] + [st.vis.size for st in sts])
+
+            def pad(a, k):
+                return np.concatenate([a, np.repeat(a[-1:], k)])
+
+            cols = jnp.asarray(
+                np.stack([pad(st.vis, V - st.vis.size) for st in sts]))
+            dl_q = jnp.stack([
+                jnp.concatenate(
+                    [st.dl,
+                     jnp.repeat(st.dl[:, -1:], V - st.vis.size, axis=1)],
+                    axis=1) for st in sts
+            ])
+            f_th = [[] for _ in sts]
+            for start in range(0, nw, n):
+                s0 = min(start, nw - n)
+                # (n', group, nlat, V)
+                th = np.asarray(
+                    _phases_kernel(s0,
+                                   n,
+                                   T,
+                                   T_solve,
+                                   P,
+                                   dl_q,
+                                   cols,
+                                   st0.tab,
+                                   batch_size=st0.opts.batch_size))[start - s0:]
+                for k, st in enumerate(sts):
+                    f_th[k].append(_disc_sums(st, th[:, k], None)[0])
+                bar.update(th.shape[0] * min(group, nq - g0))
+            for k, st in enumerate(sts[:min(group, nq - g0)]):
+                thermal[g0 + k] = np.concatenate(f_th[k])
+                fp_fs[g0 + k] = _fp_fs_ppm(thermal[g0 + k], np.zeros(nw), st,
+                                           st.wl)
+                eq_radius[g0 + k] = _equivalent_radius(thermal[g0 + k], st,
+                                                       st.wl)
+                n_visible.append(
+                    int(np.count_nonzero(np.asarray(st.weight).sum(0))))
+            del sts, cols, dl_q
+    reflected = np.zeros_like(thermal)
+    _check_output('phase_curve', fp_fs, thermal)
+    meta = dict(mode='phase_curve',
+                doppler=False,
+                wind=kw.get('wind', True),
+                rotation=kw.get('rotation', True),
+                rotation_period_days=st0.rotation_period_days,
+                r_planet=float(st0.r_planet),
+                r_top=float(st0.radius),
+                emitting_radius=method,
+                **_blend_meta(method,
+                              kw.get('orbital_distance') is not None),
+                stellar_angle=kw.get('stellar_angle', 'local'),
+                r_star=float(r_star),
+                t_star=float(t_star),
+                orbital_distance=kw.get('orbital_distance'),
+                n_wavelength=int(nw),
+                grid=list(np.shape(atmosphere.pressure)),
+                opacity=copy.deepcopy(opacity.meta),
+                wavelength_batch=st0.opts.batch_size,
+                seconds=time.time() - t0,
+                shared_lookup=True,
+                per_phase=[dict(n_visible_columns=v) for v in n_visible])
+    return results.PhaseCurve(phases,
+                              opacity.wavelength_um.copy(),
+                              fp_fs,
+                              thermal,
+                              reflected,
+                              meta,
+                              emitting_radius_m=eq_radius)
+
+
+def emission_contribution(atmosphere,
+                          opacity,
+                          r_star,
+                          t_star,
+                          phase=180.0,
+                          by='level',
+                          wavelength_stride=10,
+                          batch=500,
+                          verbose=True,
+                          **kw):
+    """Leave-one-out emission contribution function.
+
+    delta[g] is the baseline planet / star flux ratio minus the ratio
+    without group g. What "without" means depends on the groups:
+
+      by='lat', 'lon'
+          The group's columns are left out of the disc sum. Each column is
+          its own plane-parallel solve, so this is exactly that group's
+          share of the disc-integrated flux: delta >= 0, and the deltas sum
+          to the baseline (to rounding). One solve, whatever the number of
+          groups. Columns off the visible hemisphere have delta 0.
+      by='level'
+          The level is made transparent: its dtau (gas and clouds) is set to
+          0 in every column, every other cell unchanged, and the solve is
+          rerun (so this costs ntau + 1 emission spectra; wavelength_stride
+          keeps it manageable). A transparent layer emits nothing, and when
+          it is the bottom one the boundary below it emits B(T) of the
+          bottom layer, without the diffusion-approximation gradient term
+          (whose dB/dtau is meaningless across a layer of no optical
+          depth). delta has either sign (removing a cold layer above a hot
+          one brightens the planet), and the deltas need not sum to the
+          baseline. Only the disc's columns are perturbed: with
+          emitting_radius='limb', the limb rays' emission (meta['limb_ppm'];
+          up to tens of % of Fp/Fs on extended atmospheres near transit) is
+          the same in the baseline and every perturbed run, so a level's
+          share of the limb is not attributed to it.
+
+    In both cases the limb rays' own emission is meta['limb_ppm'] (None
+    without limb sums).
+
+    Args:
+        atmosphere: A gcm.Atmosphere.
+        opacity: An opacity.OpacityTable.
+        r_star: Stellar radius [m].
+        t_star: Stellar effective temperature [K].
+        phase: Orbital phase [deg].
+        by: The groups: 'level', 'lat' or 'lon'.
+        wavelength_stride: Use every n-th wavelength of the opacity grid
+            (default 10).
+        batch: Wavelengths per compiled call.
+        verbose: Show a progress bar.
+        **kw: emission()'s keywords (orbital_distance, clouds, doppler, ...).
+
+    Returns:
+        A Contribution; delta [ppm of Fp/Fs] is (G, nw).
+
+    Raises:
+        ValueError: If by is not 'level', 'lat' or 'lon',
+            wavelength_stride or batch is not a positive integer, an
+            argument is impossible or the result is not finite (as
+            emission()).
+    """
+    if by not in ('level', 'lat', 'lon'):
+        raise ValueError(f"by must be 'level', 'lat' or 'lon', not {by!r}")
+    _check_positive_int('wavelength_stride', wavelength_stride)
+    _check_positive_int('batch', batch)
+    _check_keywords('emission_contribution', kw, exclude=('return_columns',))
+    t0 = time.time()
+    st = setup(atmosphere, opacity, r_star, t_star, phase, verbose=verbose,
+               **kw)
+    idx = np.arange(0, st.wl.size, wavelength_stride)
+    # Doppler: leave out the table's unreliable end pixels (see emission).
+    lo, hi = st.edge
+    idx = idx[(idx >= lo) & (idx < st.wl.size - hi)]
+    wl = st.wl[idx]
+    nlat, nlon, ntau = st.P_full.shape
+    if by == 'level':
+        coord = np.asarray(atmosphere.z, float)
+        vis = np.asarray(st.weight) > 0
+        pres = np.array(
+            [np.median(st.P_full[..., k][vis]) for k in range(ntau)]) / 1e5
+        base = _fp_fs_ppm(*solve(st, idx, None, batch), st, wl)
+        delta = np.empty((ntau, idx.size))
+        with tqdm.tqdm(range(ntau),
+                       desc='emission contribution, by level',
+                       disable=not verbose) as bar:
+            for k in bar:
+                th, rf = solve(st, idx, st.dl.at[..., k].set(0.0), batch)
+                delta[k] = base - _fp_fs_ppm(th, rf, st, wl)
+    else:
+        n = nlat if by == 'lat' else nlon
+        coord = np.asarray(atmosphere.lat if by == 'lat' else atmosphere.lon,
+                           float)
+        pres = np.full(n, np.nan)
+        with tqdm.tqdm(total=idx.size,
+                       desc=f'emission contribution, by {by}',
+                       unit='wavelength',
+                       disable=not verbose) as bar:
+            th, rf, gth, grf = _solve(st, idx, None, batch, bar, by=by)
+        base = _fp_fs_ppm(th, rf, st, wl)
+        # The groups' shares of the disc; the limb rays' emission (with
+        # emitting_radius='limb') is not split into groups: it is
+        # meta['limb_ppm'], and the deltas sum to the baseline minus it.
+        delta = _fp_fs_ppm(gth, grf, st, wl, include_limb=False)
+    _check_output('emission_contribution', base, delta)
+    meta = dict(
+        mode='emission',
+        by=by,
+        quantity='Fp/Fs [ppm]',
+        phase=float(phase),
+        doppler=kw.get('doppler', False),
+        r_planet=float(st.r_planet),
+        r_top=float(st.radius),
+        r_star=float(r_star),
+        t_star=float(t_star),
+        wavelength_stride=int(wavelength_stride),
+        grid=list(st.P_full.shape),
+        opacity=copy.deepcopy(opacity.meta),
+        clouds=[] if st.clouds is None else st.clouds.names,
+        limb_ppm=None if st.limb is None else
+        (1e6 * np.interp(wl, st.wl, st.limb) /
+         (np.pi * np.asarray(two_stream.planck_nu(constants.C / wl, st.t_star)))
+        ).tolist(),
+        seconds=time.time() - t0)
+    return results.Contribution(opacity.wavelength_um[idx].copy(), coord, pres,
+                                delta, base, meta)
